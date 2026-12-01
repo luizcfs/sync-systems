@@ -1,0 +1,39 @@
+[package]
+name = "syncsystems"
+version = "0.1.0"
+description = "Ecossistema Liquid Glass & Dynamic Droplet para sincronização entre macOS, Windows 11, SteamOS e Android"
+authors = ["luizcfs"]
+edition = "2021"
+
+[lib]
+name = "syncsystems_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["macos-private-api", "tray-icon"] }
+tauri-plugin-clipboard-manager = "2"
+tauri-plugin-dialog = "2"
+tauri-plugin-shell = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+axum = { version = "0.7", features = ["multipart"] }
+tower-http = { version = "0.6", features = ["cors"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "multipart"] }
+futures-util = "0.3"
+mdns-sd = "0.11"
+local-ip-address = "0.6"
+sysinfo = "0.32"
+uuid = { version = "1", features = ["v4"] }
+dirs = "5"
+chrono = { version = "0.4", features = ["serde"] }
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true
