@@ -16,13 +16,16 @@ jobs:
       matrix:
         include:
           # MacBook Air M5 (Apple Silicon nativo — zero SDK instalado no Mac!)
-          - platform: "macos-latest"
+          - name: "macos-arm64"
+            platform: "macos-latest"
             args: "--target aarch64-apple-darwin"
           # Windows 11 x64
-          - platform: "windows-latest"
-            args: ""
+          - name: "windows-x64"
+            platform: "windows-latest"
+            args: "--bundles nsis"
           # Steam Deck OLED (SteamOS AppImage autocontido)
-          - platform: "ubuntu-22.04"
+          - name: "steamos-x64"
+            platform: "ubuntu-22.04"
             args: "--bundles appimage"
 
     runs-on: ${{ matrix.platform }}
@@ -33,13 +36,23 @@ jobs:
         if: matrix.platform == 'ubuntu-22.04'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libasound2-dev
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libasound2-dev
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: "npm"
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
