@@ -249,7 +249,7 @@ export const HubWindow: React.FC = () => {
   };
 
   return (
-    <div className="hub-shell">
+    <div className="hub-shell" data-os={localDevice?.os ?? "unknown"}>
       {/* Barra superior estilo macOS Liquid Glass */}
       <header className="hub-titlebar" data-tauri-drag-region>
         <div className="traffic-lights">

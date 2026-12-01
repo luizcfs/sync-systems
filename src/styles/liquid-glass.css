@@ -84,25 +84,23 @@ button:disabled {
   display: flex;
   justify-content: center;
   align-items: flex-start;
-  padding-top: 2px;
+  padding: 6px 18px 20px;
   background: transparent;
 }
 
 .droplet-pill {
   position: relative;
-  width: 212px;
+  width: 216px;
   height: 36px;
   border-radius: 999px;
   background:
-    radial-gradient(120% 160% at 50% 0%, rgba(92, 200, 255, 0.2) 0%, rgba(10, 14, 24, 0.92) 58%),
-    rgba(8, 11, 19, 0.88);
-  backdrop-filter: blur(28px) saturate(190%);
-  -webkit-backdrop-filter: blur(28px) saturate(190%);
-  border: 1px solid rgba(255, 255, 255, 0.16);
+    radial-gradient(120% 150% at 50% 0%, rgba(100, 208, 255, 0.24) 0%, rgba(11, 16, 28, 0.95) 60%),
+    rgba(8, 12, 21, 0.95);
+  border: 1px solid rgba(255, 255, 255, 0.17);
   box-shadow:
     inset 0 1px 0.5px var(--glass-specular-top),
     inset 0 -1px 2px var(--glass-specular-cyan),
-    0 10px 28px rgba(0, 0, 0, 0.46);
+    0 4px 10px rgba(0, 0, 0, 0.26);
   display: flex;
   flex-direction: column;
   justify-content: flex-start;
@@ -127,20 +125,20 @@ button:disabled {
 
 .droplet-pill.is-expanded {
   width: 424px;
-  height: 152px;
-  border-radius: 30px;
+  height: 154px;
+  border-radius: 28px;
   padding: 10px 14px 12px;
   box-shadow:
     inset 0 1.2px 0.8px rgba(255, 255, 255, 0.55),
     inset 0 -1px 3px rgba(86, 204, 242, 0.32),
-    0 18px 40px rgba(0, 0, 0, 0.58);
+    0 6px 12px rgba(0, 0, 0, 0.32);
 }
 
 .droplet-pill.is-dragging {
   border-color: rgba(86, 204, 242, 0.85);
   box-shadow:
     inset 0 0 18px rgba(86, 204, 242, 0.35),
-    0 18px 42px rgba(47, 128, 237, 0.42);
+    0 6px 14px rgba(47, 128, 237, 0.36);
 }
 
 .droplet-compact-row {
@@ -275,21 +273,23 @@ button:disabled {
 .hub-shell {
   width: 100%;
   height: 100%;
-  border-radius: 26px;
+  border-radius: 22px;
   background:
-    radial-gradient(90% 75% at 15% 0%, rgba(56, 189, 248, 0.18), transparent 65%),
-    radial-gradient(80% 70% at 90% 100%, rgba(59, 130, 246, 0.18), transparent 65%),
-    var(--glass-bg-deep);
-  backdrop-filter: blur(36px) saturate(195%);
-  -webkit-backdrop-filter: blur(36px) saturate(195%);
-  border: 1px solid var(--glass-border-outer);
+    radial-gradient(90% 75% at 15% 0%, rgba(56, 189, 248, 0.16), transparent 65%),
+    radial-gradient(80% 70% at 90% 100%, rgba(59, 130, 246, 0.16), transparent 65%),
+    rgba(10, 15, 26, 0.44);
+  border: 1px solid rgba(255, 255, 255, 0.16);
   box-shadow:
-    inset 0 1.2px 0.6px var(--glass-specular-top),
-    inset 0 -1px 2px rgba(86, 204, 242, 0.18),
-    0 24px 60px rgba(0, 0, 0, 0.55);
+    inset 0 1px 0.5px var(--glass-specular-top),
+    inset 0 -1px 2px rgba(86, 204, 242, 0.18);
   display: flex;
   flex-direction: column;
   overflow: hidden;
+}
+
+/* No Windows 11 o recorte nativo DWMWCP_ROUND é de 8px — alinhar 1:1 evita borda dupla nos 4 cantos */
+.hub-shell[data-os="windows"] {
+  border-radius: 8px;
 }
 
 .hub-titlebar {

@@ -16,8 +16,8 @@
         "label": "droplet",
         "title": "SyncSystems Droplet",
         "url": "/?window=droplet",
-        "width": 440,
-        "height": 168,
+        "width": 460,
+        "height": 64,
         "decorations": false,
         "transparent": true,
         "alwaysOnTop": true,
@@ -36,8 +36,15 @@
         "center": true,
         "decorations": false,
         "transparent": true,
-        "shadow": true,
-        "visible": false
+        "shadow": false,
+        "visible": false,
+        "windowEffects": {
+          "effects": ["liquidGlassRegular", "hudWindow", "acrylic"],
+          "state": "active",
+          "radius": 22.0,
+          "color": [10, 16, 28, 105],
+          "interactive": true
+        }
       }
     ],
     "security": {

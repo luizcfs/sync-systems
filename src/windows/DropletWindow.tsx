@@ -119,12 +119,12 @@ export const DropletWindow: React.FC = () => {
     };
   }, []);
 
-  // Ajusta a altura lógica da janela transparente para nunca bloquear cliques abaixo da pílula!
+  // Ajusta a altura lógica da janela transparente com folga suficiente p/ sombra suave sem cortes!
   useEffect(() => {
     if (!isTauriRuntime()) return;
     const win = getCurrentWindow();
-    const targetHeight = expanded ? 168 : 44;
-    win.setSize(new LogicalSize(440, targetHeight)).catch(() => {});
+    const targetHeight = expanded ? 186 : 64;
+    win.setSize(new LogicalSize(460, targetHeight)).catch(() => {});
   }, [expanded]);
 
   const onlineCount = peers.filter((p) => p.online).length;
