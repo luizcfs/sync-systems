@@ -115,6 +115,12 @@ O workflow [`.github/workflows/release.yml`](./.github/workflows/release.yml) co
 - **Windows 11 (`x64`):** `SyncSystems_x64-setup.exe`
 - **SteamOS / Linux (`x64`):** `SyncSystems_amd64.AppImage` *(ideal para o filesystem imutável do Steam Deck)*
 
+> **Nota para macOS (Apps sem certificado pago Apple Developer ID de \$99/ano):**
+> Ao baixar o `.dmg` pelo navegador e arrastar para `/Applications`, o Gatekeeper adiciona a flag de quarentena. Caso o macOS bloqueie a primeira abertura, rode uma única vez no Terminal:
+> ```bash
+> xattr -cr /Applications/SyncSystems.app
+> ```
+
 ---
 
 ## 📂 Arquitetura do Projeto
