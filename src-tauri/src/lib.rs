@@ -173,6 +173,8 @@ async fn toggle_hub_window(app: AppHandle, force_open: Option<bool>) -> Result<(
         let should_show = force_open.unwrap_or(!visible);
         if should_show {
             let _ = hub.show();
+            #[cfg(target_os = "windows")]
+            apply_hub_dwm_attributes(&hub);
             let _ = hub.set_focus();
         } else {
             let _ = hub.hide();
@@ -183,19 +185,260 @@ async fn toggle_hub_window(app: AppHandle, force_open: Option<bool>) -> Result<(
 
 fn position_droplet_top_center(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("droplet") {
+        let _ = win.set_shadow(false);
         if let Ok(Some(monitor)) = win.primary_monitor() {
             let screen_size = monitor.size();
             let win_size = win.outer_size().unwrap_or(tauri::PhysicalSize {
-                width: 440,
-                height: 168,
+                width: 460,
+                height: 64,
             });
             let x = ((screen_size.width as i32) - (win_size.width as i32)) / 2;
             #[cfg(target_os = "macos")]
             let y = 0;
             #[cfg(not(target_os = "macos"))]
-            let y = 6;
+            let y = 4;
             let _ = win.set_position(PhysicalPosition::new(x, y));
         }
+    }
+}
+
+#[cfg(target_os = "windows")]
+unsafe extern "system" fn frameless_subclass_proc(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    umsg: u32,
+    wparam: windows_sys::Win32::Foundation::WPARAM,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+    uidsubclass: usize,
+    _dwrefdata: usize,
+) -> windows_sys::Win32::Foundation::LRESULT {
+    use windows_sys::Win32::UI::Shell::DefSubclassProc;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GWL_STYLE, STYLESTRUCT, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCPAINT, WM_STYLECHANGING,
+        WS_CAPTION, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    };
+
+    match umsg {
+        // Impede que o tao re-adicione WS_CAPTION / WS_SYSMENU em show(), setSize(), maximize(), etc.!
+        WM_STYLECHANGING if wparam == (GWL_STYLE as usize) && lparam != 0 => {
+            let ss = &mut *(lparam as *mut STYLESTRUCT);
+            if uidsubclass == 1 {
+                // Droplet: pura WS_POPUP sem borda redimensionável
+                let forbidden =
+                    WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+                ss.styleNew = (ss.styleNew & !forbidden) | WS_POPUP;
+            } else {
+                // Hub (uidsubclass == 2): remove WS_CAPTION e WS_SYSMENU p/ o DWM nunca pintar (- □ X)!
+                let forbidden = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+                ss.styleNew = (ss.styleNew & !forbidden) | WS_POPUP;
+            }
+            0
+        }
+        WM_NCCALCSIZE => 0,
+        WM_NCACTIVATE => DefSubclassProc(hwnd, umsg, wparam, -1),
+        WM_NCPAINT => 0,
+        _ => DefSubclassProc(hwnd, umsg, wparam, lparam),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn apply_hub_dwm_attributes(hub_win: &tauri::WebviewWindow) {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use windows_sys::Win32::Graphics::Dwm::{
+        DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMNCRP_ENABLED,
+        DWMWA_BORDER_COLOR, DWMWA_NCRENDERING_POLICY, DWMWA_SYSTEMBACKDROP_TYPE,
+        DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    };
+    use windows_sys::Win32::UI::Controls::{
+        SetWindowThemeAttribute, MARGINS, WTA_NONCLIENT, WTA_OPTIONS, WTNCA_NODRAWCAPTION,
+        WTNCA_NODRAWICON, WTNCA_NOMIRRORHELP, WTNCA_NOSYSMENU,
+    };
+    use windows_sys::Win32::UI::Shell::SetWindowSubclass;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE,
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_CAPTION,
+        WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+    };
+
+    const DWM_COLOR_NONE: u32 = 0xFFFFFFFE;
+    const DWMSBT_TRANSIENTWINDOW_ACRYLIC: i32 = 3;
+
+    let hide_nc_glyphs = WTA_OPTIONS {
+        dwFlags: WTNCA_NODRAWCAPTION | WTNCA_NODRAWICON | WTNCA_NOSYSMENU | WTNCA_NOMIRRORHELP,
+        dwMask: WTNCA_NODRAWCAPTION | WTNCA_NODRAWICON | WTNCA_NOSYSMENU | WTNCA_NOMIRRORHELP,
+    };
+
+    if let Ok(hwnd_raw) = hub_win.hwnd() {
+        let hwnd = hwnd_raw.0 as *mut c_void;
+        unsafe {
+            let _ = SetWindowSubclass(hwnd, Some(frameless_subclass_proc), 2, 0);
+
+            let _ = SetWindowThemeAttribute(
+                hwnd,
+                WTA_NONCLIENT,
+                &hide_nc_glyphs as *const _ as *const c_void,
+                size_of::<WTA_OPTIONS>() as u32,
+            );
+
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+            let forbidden = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+            SetWindowLongPtrW(hwnd, GWL_STYLE, ((style & !forbidden) | WS_POPUP) as isize);
+
+            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex_style & !WS_EX_WINDOWEDGE) as isize);
+
+            let full_glass = MARGINS {
+                cxLeftWidth: -1,
+                cxRightWidth: -1,
+                cyTopHeight: -1,
+                cyBottomHeight: -1,
+            };
+            let dwm_enabled: i32 = DWMNCRP_ENABLED;
+            let dark_mode: i32 = 1;
+            let backdrop_acrylic: i32 = DWMSBT_TRANSIENTWINDOW_ACRYLIC;
+            let round_corners: i32 = DWMWCP_ROUND;
+            let no_border: u32 = DWM_COLOR_NONE;
+
+            let _ = DwmExtendFrameIntoClientArea(hwnd, &full_glass);
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_NCRENDERING_POLICY as u32,
+                &dwm_enabled as *const _ as *const c_void,
+                4,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+                &dark_mode as *const _ as *const c_void,
+                4,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE as u32,
+                &backdrop_acrylic as *const _ as *const c_void,
+                4,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                &round_corners as *const _ as *const c_void,
+                4,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR as u32,
+                &no_border as *const _ as *const c_void,
+                4,
+            );
+
+            let _ = SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn configure_windows_dwm_chrome(app: &AppHandle) {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use windows_sys::Win32::Graphics::Dwm::{
+        DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMNCRP_ENABLED,
+        DWMWA_BORDER_COLOR, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE,
+        DWMWCP_DONOTROUND,
+    };
+    use windows_sys::Win32::UI::Controls::{
+        SetWindowThemeAttribute, MARGINS, WTA_NONCLIENT, WTA_OPTIONS, WTNCA_NODRAWCAPTION,
+        WTNCA_NODRAWICON, WTNCA_NOMIRRORHELP, WTNCA_NOSYSMENU,
+    };
+    use windows_sys::Win32::UI::Shell::SetWindowSubclass;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE,
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_CAPTION,
+        WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    };
+
+    const DWM_COLOR_NONE: u32 = 0xFFFFFFFE;
+
+    let hide_nc_glyphs = WTA_OPTIONS {
+        dwFlags: WTNCA_NODRAWCAPTION | WTNCA_NODRAWICON | WTNCA_NOSYSMENU | WTNCA_NOMIRRORHELP,
+        dwMask: WTNCA_NODRAWCAPTION | WTNCA_NODRAWICON | WTNCA_NOSYSMENU | WTNCA_NOMIRRORHELP,
+    };
+
+    // 1. Droplet (Pílula)
+    if let Some(drop_win) = app.get_webview_window("droplet") {
+        if let Ok(hwnd_raw) = drop_win.hwnd() {
+            let hwnd = hwnd_raw.0 as *mut c_void;
+            unsafe {
+                let _ = SetWindowSubclass(hwnd, Some(frameless_subclass_proc), 1, 0);
+
+                let _ = SetWindowThemeAttribute(
+                    hwnd,
+                    WTA_NONCLIENT,
+                    &hide_nc_glyphs as *const _ as *const c_void,
+                    size_of::<WTA_OPTIONS>() as u32,
+                );
+
+                let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+                let forbidden =
+                    WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+                let clean_style = ((style & !forbidden) | WS_POPUP) as isize;
+                SetWindowLongPtrW(hwnd, GWL_STYLE, clean_style);
+
+                let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex_style & !WS_EX_WINDOWEDGE) as isize);
+
+                let dwm_enabled: i32 = DWMNCRP_ENABLED;
+                let no_round: i32 = DWMWCP_DONOTROUND;
+                let no_border: u32 = DWM_COLOR_NONE;
+                let zero_margins = MARGINS {
+                    cxLeftWidth: 0,
+                    cxRightWidth: 0,
+                    cyTopHeight: 0,
+                    cyBottomHeight: 0,
+                };
+                let _ = DwmExtendFrameIntoClientArea(hwnd, &zero_margins);
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_NCRENDERING_POLICY as u32,
+                    &dwm_enabled as *const _ as *const c_void,
+                    4,
+                );
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                    &no_round as *const _ as *const c_void,
+                    4,
+                );
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_BORDER_COLOR as u32,
+                    &no_border as *const _ as *const c_void,
+                    4,
+                );
+
+                let _ = SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+
+    // 2. Hub Principal
+    if let Some(hub_win) = app.get_webview_window("hub") {
+        apply_hub_dwm_attributes(&hub_win);
     }
 }
 
@@ -214,6 +457,8 @@ fn setup_tray(app: &AppHandle, state: Arc<AppState>) -> Result<(), Box<dyn std::
             "open_hub" => {
                 if let Some(hub) = app.get_webview_window("hub") {
                     let _ = hub.show();
+                    #[cfg(target_os = "windows")]
+                    apply_hub_dwm_attributes(&hub);
                     let _ = hub.set_focus();
                 }
             }
@@ -254,6 +499,8 @@ fn setup_tray(app: &AppHandle, state: Arc<AppState>) -> Result<(), Box<dyn std::
             {
                 if let Some(hub) = tray.app_handle().get_webview_window("hub") {
                     let _ = hub.show();
+                    #[cfg(target_os = "windows")]
+                    apply_hub_dwm_attributes(&hub);
                     let _ = hub.set_focus();
                 }
             }
@@ -279,6 +526,8 @@ pub fn run() {
         .setup(move |app| {
             let handle = app.handle().clone();
             position_droplet_top_center(&handle);
+            #[cfg(target_os = "windows")]
+            configure_windows_dwm_chrome(&handle);
             let _ = setup_tray(&handle, Arc::clone(&shared_state));
 
             spawn_transfer_server(handle.clone(), Arc::clone(&shared_state));
