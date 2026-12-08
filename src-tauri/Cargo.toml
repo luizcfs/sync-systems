@@ -1,6 +1,6 @@
 [package]
 name = "syncsystems"
-version = "0.2.0"
+version = "0.3.0"
 description = "Ecossistema Liquid Glass & Dynamic Droplet para sincronização entre macOS, Windows 11, SteamOS e Android"
 authors = ["luizcfs"]
 edition = "2021"
