@@ -1,5 +1,10 @@
+pub mod localsend;
+
 use crate::discovery::{build_local_peer_snapshot, AppState};
-use crate::models::{PeerDevice, TransferActivity, TransferProgressPayload, SYNCSYSTEMS_PORT};
+use crate::models::{
+    ConnectionChannel, PeerDevice, TransferActivity, TransferProgressPayload, LOCALSEND_PORT,
+    SYNCSYSTEMS_PORT,
+};
 use axum::{
     extract::{DefaultBodyLimit, Multipart, State},
     http::StatusCode,
@@ -8,9 +13,12 @@ use axum::{
 };
 use chrono::Local;
 use futures_util::StreamExt;
+use localsend::{send_files_via_localsend, send_text_via_localsend, spawn_localsend_server};
 use serde::{Deserialize, Serialize};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tokio::fs::{self, File};
@@ -37,7 +45,11 @@ pub fn downloads_sync_dir() -> PathBuf {
 }
 
 pub fn spawn_transfer_server(app: AppHandle, state: Arc<AppState>) {
-    let ctx = HttpCtx { app, state };
+    // 1. Servidor nativo SyncSystems (:53319)
+    let ctx = HttpCtx {
+        app: app.clone(),
+        state: Arc::clone(&state),
+    };
 
     tauri::async_runtime::spawn(async move {
         let router = Router::new()
@@ -50,7 +62,74 @@ pub fn spawn_transfer_server(app: AppHandle, state: Arc<AppState>) {
 
         let bind_addr = format!("0.0.0.0:{SYNCSYSTEMS_PORT}");
         if let Ok(listener) = tokio::net::TcpListener::bind(&bind_addr).await {
-            let _ = axum::serve(listener, router).await;
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        }
+    });
+
+    // 2. Servidor LocalSend v2 (:53317) p/ receber arquivos e textos direto do S25 Ultra!
+    spawn_localsend_server(app.clone(), Arc::clone(&state));
+
+    // 3. Observador opcional de Auto-Sync do Ctrl+C / Cmd+C sem loop infinito!
+    spawn_auto_clipboard_watcher(app, state);
+}
+
+fn spawn_auto_clipboard_watcher(app: AppHandle, state: Arc<AppState>) {
+    tauri::async_runtime::spawn(async move {
+        // Inicializa snapshot inicial do clipboard para não disparar envio antigo no boot
+        if let Ok(initial) = app.clipboard().read_text() {
+            *state.last_observed_clipboard.write().await = initial;
+        }
+
+        loop {
+            tokio::time::sleep(Duration::from_millis(950)).await;
+            let enabled = state.settings.read().await.auto_clipboard_sync;
+            if !enabled {
+                continue;
+            }
+
+            let Ok(current) = app.clipboard().read_text() else {
+                continue;
+            };
+            if current.trim().is_empty() {
+                continue;
+            }
+
+            let changed = {
+                let last = state.last_observed_clipboard.read().await;
+                *last != current
+            };
+
+            if !changed {
+                continue;
+            }
+
+            *state.last_observed_clipboard.write().await = current.clone();
+
+            // Envia automaticamente para todos os peers SyncSystems online!
+            let targets: Vec<PeerDevice> = {
+                let map = state.peers.read().await;
+                map.values()
+                    .filter(|p| {
+                        p.online
+                            && p.channel != ConnectionChannel::LocalSend
+                            && p.port == SYNCSYSTEMS_PORT
+                    })
+                    .cloned()
+                    .collect()
+            };
+
+            for peer in targets {
+                let url = format!("http://{}:{}/api/v1/clipboard", peer.ip, peer.port);
+                let payload = ClipboardPushBody {
+                    text: current.clone(),
+                    sender_name: state.local_name.clone(),
+                };
+                let _ = state.http_client.post(&url).json(&payload).send().await;
+            }
         }
     });
 }
@@ -63,10 +142,18 @@ async fn handle_clipboard(
     State(ctx): State<HttpCtx>,
     Json(body): Json<ClipboardPushBody>,
 ) -> Result<StatusCode, (StatusCode, String)> {
+    // Grava no registro ANTES de alterar o clipboard do SO para evitar ping-pong no Auto-Sync!
+    *ctx.state.last_observed_clipboard.write().await = body.text.clone();
+
     ctx.app
         .clipboard()
         .write_text(body.text.clone())
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Erro ao gravar clipboard: {e}")))?;
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Erro ao gravar clipboard: {e}"),
+            )
+        })?;
 
     let preview: String = body.text.chars().take(120).collect();
     let item = TransferActivity {
@@ -84,7 +171,7 @@ async fn handle_clipboard(
     record_activity(&ctx.state, &ctx.app, item).await;
     let _ = ctx.app.emit(
         "sync://toast",
-        format!("📋 Área de transferência recebida de {}", body.sender_name),
+        format!("📋 Área de transferência sincronizada de {}", body.sender_name),
     );
 
     Ok(StatusCode::OK)
@@ -117,7 +204,7 @@ async fn handle_file_upload(
         let raw_name = field
             .file_name()
             .map(|s| s.to_string())
-            .unwrap_or_else(|| format!("arquivo_{}.bin", UtcTimestampSuffix()));
+            .unwrap_or_else(|| format!("arquivo_{}.bin", chrono::Utc::now().timestamp()));
         let safe_name = sanitize_filename(&raw_name);
         let save_path = dest_dir.join(&safe_name);
 
@@ -180,11 +267,6 @@ async fn handle_file_upload(
     Ok(StatusCode::OK)
 }
 
-#[allow(non_snake_case)]
-fn UtcTimestampSuffix() -> i64 {
-    chrono::Utc::now().timestamp()
-}
-
 pub fn sanitize_filename(name: &str) -> String {
     std::path::Path::new(name)
         .file_name()
@@ -227,6 +309,10 @@ pub async fn push_clipboard(
 
     if text.trim().is_empty() {
         return Err("Sua área de transferência está vazia.".into());
+    }
+
+    if peer.channel == ConnectionChannel::LocalSend || peer.port == LOCALSEND_PORT {
+        return send_text_via_localsend(app, state, &peer, &text).await;
     }
 
     let url = format!("http://{}:{}/api/v1/clipboard", peer.ip, peer.port);
@@ -286,6 +372,10 @@ pub async fn send_files_streaming(
         return Err("Nenhum arquivo selecionado para envio.".into());
     }
 
+    if peer.channel == ConnectionChannel::LocalSend || peer.port == LOCALSEND_PORT {
+        return send_files_via_localsend(app, state, &peer, file_paths).await;
+    }
+
     let url = format!("http://{}:{}/api/v1/upload", peer.ip, peer.port);
     let client = reqwest::Client::new();
     let mut sent_count = 0usize;
@@ -318,14 +408,14 @@ pub async fn send_files_streaming(
                 use tokio::io::AsyncReadExt;
                 match f.read(&mut buf).await {
                     Ok(0) => None,
-                    Ok(n) => Some((Ok::<bytes_vec::Chunk, std::io::Error>(bytes_vec::Chunk(buf[..n].to_vec())), (f, buf))),
+                    Ok(n) => Some((Ok::<Vec<u8>, std::io::Error>(buf[..n].to_vec()), (f, buf))),
                     Err(e) => Some((Err(e), (f, buf))),
                 }
             },
         )
         .map(move |res| {
-            if let Ok(ref c) = res {
-                sent_so_far += c.0.len() as u64;
+            if let Ok(ref chunk) = res {
+                sent_so_far += chunk.len() as u64;
                 let pct = if total_bytes > 0 {
                     ((sent_so_far.saturating_mul(100)) / total_bytes).min(100) as u8
                 } else {
@@ -344,7 +434,7 @@ pub async fn send_files_streaming(
                     },
                 );
             }
-            res.map(|c| c.0)
+            res
         });
 
         let body = reqwest::Body::wrap_stream(stream);
@@ -389,10 +479,6 @@ pub async fn send_files_streaming(
         "{} arquivo(s) enviado(s) com sucesso para {}!",
         sent_count, peer.name
     ))
-}
-
-mod bytes_vec {
-    pub struct Chunk(pub Vec<u8>);
 }
 
 #[cfg(test)]
