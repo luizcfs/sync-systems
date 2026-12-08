@@ -20,7 +20,7 @@ use models::{
     RemoteHostProbe, StreamingReadiness, TransferActivity, LOCALSEND_PORT,
 };
 use serde::Serialize;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
@@ -36,6 +36,43 @@ pub struct BootstrapPayload {
     pub streaming: StreamingReadiness,
     pub android_tools: AndroidToolsStatus,
     pub settings: AppSettings,
+    /// `true` quando o app foi aberto no Gaming Mode do Steam Deck (gamescope) ou via `--gaming`/`--deck`.
+    pub gaming_mode: bool,
+}
+
+static GAMING_MODE: OnceLock<bool> = OnceLock::new();
+
+/// Detecta (uma única vez por processo) se o SyncSystems deve rodar no Modo Gaming (Console Hub).
+///
+/// Condições (qualquer uma):
+/// 1. Argumento `--gaming` ou `--deck`;
+/// 2. Variável `SYNCSYSTEMS_GAMING=1`;
+/// 3. Linux: `GAMESCOPE_WAYLAND_DISPLAY` presente OU (`SteamDeck=1` fora de uma sessão KDE).
+pub fn is_gaming_mode() -> bool {
+    *GAMING_MODE.get_or_init(detect_gaming_mode)
+}
+
+fn detect_gaming_mode() -> bool {
+    if std::env::args().any(|a| a == "--gaming" || a == "--deck") {
+        return true;
+    }
+    if std::env::var("SYNCSYSTEMS_GAMING").as_deref() == Ok("1") {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var_os("GAMESCOPE_WAYLAND_DISPLAY").is_some() {
+            return true;
+        }
+        let is_steam_deck = std::env::var("SteamDeck").as_deref() == Ok("1");
+        let outside_kde = std::env::var("XDG_CURRENT_DESKTOP")
+            .map(|d| !d.to_lowercase().contains("kde"))
+            .unwrap_or(true);
+        if is_steam_deck && outside_kde {
+            return true;
+        }
+    }
+    false
 }
 
 #[tauri::command]
@@ -54,7 +91,20 @@ async fn get_bootstrap_state(state: State<'_, Arc<AppState>>) -> Result<Bootstra
         streaming,
         android_tools,
         settings,
+        gaming_mode: is_gaming_mode(),
     })
+}
+
+/// Consulta leve (sem varredura de rede) usada pelo `App.tsx` p/ decidir entre Hub e GamingWindow no boot.
+#[tauri::command]
+fn get_gaming_mode() -> bool {
+    is_gaming_mode()
+}
+
+/// Encerra o processo inteiro. No Gaming Mode não há bandeja nem botão X: é o "Sair para a Steam".
+#[tauri::command]
+fn exit_app(app: AppHandle) {
+    app.exit(0);
 }
 
 #[tauri::command]
@@ -246,12 +296,25 @@ async fn run_android_tool(action: String, ip: Option<String>) -> Result<String, 
     launch_android_action(&action, ip.as_deref())
 }
 
-#[tauri::command]
-async fn toggle_hub_window(app: AppHandle, force_open: Option<bool>) -> Result<(), String> {
+fn set_hub_visibility(app: &AppHandle, should_show: bool) {
+    if is_gaming_mode() {
+        // No gamescope não existe bandeja nem Gota: o Hub é a única superfície e nunca deve sumir.
+        if let Some(drop_win) = app.get_webview_window("droplet") {
+            let _ = drop_win.hide();
+        }
+        if let Some(hub) = app.get_webview_window("hub") {
+            let _ = hub.show();
+            let _ = hub.set_focus();
+        }
+        return;
+    }
+
     if let Some(hub) = app.get_webview_window("hub") {
-        let visible = hub.is_visible().unwrap_or(false);
-        let should_show = force_open.unwrap_or(!visible);
         if should_show {
+            // Oculta a Gota alwaysOnTop enquanto o Hub estiver aberto p/ nunca sobrepor a barra de abas em telas 1280x800 (Deck)
+            if let Some(drop_win) = app.get_webview_window("droplet") {
+                let _ = drop_win.hide();
+            }
             let _ = hub.show();
             #[cfg(target_os = "windows")]
             apply_hub_dwm_attributes(&hub);
@@ -260,7 +323,20 @@ async fn toggle_hub_window(app: AppHandle, force_open: Option<bool>) -> Result<(
             let _ = hub.set_focus();
         } else {
             let _ = hub.hide();
+            if let Some(drop_win) = app.get_webview_window("droplet") {
+                let _ = drop_win.show();
+                position_droplet_top_center(app);
+            }
         }
+    }
+}
+
+#[tauri::command]
+async fn toggle_hub_window(app: AppHandle, force_open: Option<bool>) -> Result<(), String> {
+    if let Some(hub) = app.get_webview_window("hub") {
+        let visible = hub.is_visible().unwrap_or(false);
+        let should_show = force_open.unwrap_or(!visible);
+        set_hub_visibility(&app, should_show);
     }
     Ok(())
 }
@@ -540,6 +616,28 @@ fn configure_windows_dwm_chrome(app: &AppHandle) {
     }
 }
 
+/// Gaming Mode (gamescope): oculta a Gota alwaysOnTop (o gamescope a esticaria p/ 1280x800 e
+/// bloquearia a tela) e entrega o Hub em tela cheia 1280x800 com foco imediato.
+fn configure_gaming_mode_windows(app: &AppHandle) {
+    if let Some(drop_win) = app.get_webview_window("droplet") {
+        let _ = drop_win.hide();
+    }
+    if let Some(hub) = app.get_webview_window("hub") {
+        let _ = hub.set_size(tauri::LogicalSize::new(1280.0, 800.0));
+        #[cfg(target_os = "linux")]
+        {
+            let _ = hub.set_fullscreen(true);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            // macOS/Windows (`--gaming` p/ testes): janela 1280x800 centralizada, sem tocar no DWM/vibrancy.
+            let _ = hub.center();
+        }
+        let _ = hub.show();
+        let _ = hub.set_focus();
+    }
+}
+
 fn setup_tray(app: &AppHandle, state: Arc<AppState>) -> Result<(), Box<dyn std::error::Error>> {
     let open_hub = MenuItem::with_id(app, "open_hub", "Abrir Painel SyncSystems", true, None::<&str>)?;
     let toggle_drop =
@@ -555,14 +653,7 @@ fn setup_tray(app: &AppHandle, state: Arc<AppState>) -> Result<(), Box<dyn std::
         .tooltip("SyncSystems • Ecossistema Conectado")
         .on_menu_event(move |app, event| match event.id.as_ref() {
             "open_hub" => {
-                if let Some(hub) = app.get_webview_window("hub") {
-                    let _ = hub.show();
-                    #[cfg(target_os = "windows")]
-                    apply_hub_dwm_attributes(&hub);
-                    #[cfg(target_os = "linux")]
-                    apply_linux_kwin_blur();
-                    let _ = hub.set_focus();
-                }
+                set_hub_visibility(app, true);
             }
             "toggle_drop" => {
                 if let Some(drop_win) = app.get_webview_window("droplet") {
@@ -570,6 +661,7 @@ fn setup_tray(app: &AppHandle, state: Arc<AppState>) -> Result<(), Box<dyn std::
                         let _ = drop_win.hide();
                     } else {
                         let _ = drop_win.show();
+                        position_droplet_top_center(app);
                     }
                 }
             }
@@ -599,14 +691,7 @@ fn setup_tray(app: &AppHandle, state: Arc<AppState>) -> Result<(), Box<dyn std::
                 ..
             } = event
             {
-                if let Some(hub) = tray.app_handle().get_webview_window("hub") {
-                    let _ = hub.show();
-                    #[cfg(target_os = "windows")]
-                    apply_hub_dwm_attributes(&hub);
-                    #[cfg(target_os = "linux")]
-                    apply_linux_kwin_blur();
-                    let _ = hub.set_focus();
-                }
+                set_hub_visibility(tray.app_handle(), true);
             }
         });
 
@@ -629,11 +714,21 @@ pub fn run() {
         .manage(shared_state.clone())
         .setup(move |app| {
             let handle = app.handle().clone();
-            position_droplet_top_center(&handle);
+            let gaming = is_gaming_mode();
+            if !gaming {
+                position_droplet_top_center(&handle);
+            }
             #[cfg(target_os = "windows")]
             configure_windows_dwm_chrome(&handle);
             #[cfg(target_os = "linux")]
-            apply_linux_kwin_blur();
+            {
+                if !gaming {
+                    apply_linux_kwin_blur();
+                }
+            }
+            if gaming {
+                configure_gaming_mode_windows(&handle);
+            }
             let _ = setup_tray(&handle, Arc::clone(&shared_state));
 
             spawn_transfer_server(handle.clone(), Arc::clone(&shared_state));
@@ -656,6 +751,8 @@ pub fn run() {
             save_pinned_peer,
             run_android_tool,
             toggle_hub_window,
+            get_gaming_mode,
+            exit_app,
         ])
         .run(tauri::generate_context!())
         .expect("erro fatal ao iniciar aplicação Tauri SyncSystems");
