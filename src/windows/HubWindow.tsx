@@ -41,6 +41,7 @@ import {
   setAutoClipboardSync,
   startGameStream,
   subscribeSyncEvents,
+  toggleHubWindow,
   wakePeer,
 } from "../api";
 import type {
@@ -94,7 +95,12 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
-export const HubWindow: React.FC = () => {
+export interface HubWindowProps {
+  /** Alterna a janela principal para o Modo Gaming (Console Hub) sem reiniciar o app. */
+  onEnterGamingMode?: () => void;
+}
+
+export const HubWindow: React.FC<HubWindowProps> = ({ onEnterGamingMode }) => {
   const [tab, setTab] = useState<ActiveTab>("devices");
   const [localDevice, setLocalDevice] = useState<PeerDevice | null>(null);
   const [peers, setPeers] = useState<PeerDevice[]>([]);
@@ -304,13 +310,13 @@ export const HubWindow: React.FC = () => {
 
   return (
     <div className="hub-shell" data-os={localDevice?.os ?? "unknown"}>
-      <header className="hub-titlebar" data-tauri-drag-region>
+      <header className="hub-titlebar">
         <div className="traffic-lights">
           <button
             type="button"
             className="traffic-dot close"
             aria-label="Fechar painel"
-            onClick={() => isTauriRuntime() && getCurrentWindow().hide()}
+            onClick={() => toggleHubWindow(false)}
           />
           <button
             type="button"
@@ -335,10 +341,13 @@ export const HubWindow: React.FC = () => {
           </div>
         </div>
 
+        <div className="hub-drag-spacer" data-tauri-drag-region />
+
         <nav className="hub-tabs" aria-label="Seções principais">
           <button
             type="button"
             className={`hub-tab ${tab === "devices" ? "active" : ""}`}
+            onMouseDown={(e) => e.stopPropagation()}
             onClick={() => setTab("devices")}
           >
             <Wifi size={14} />
@@ -347,6 +356,7 @@ export const HubWindow: React.FC = () => {
           <button
             type="button"
             className={`hub-tab ${tab === "streaming" ? "active" : ""}`}
+            onMouseDown={(e) => e.stopPropagation()}
             onClick={() => setTab("streaming")}
           >
             <Tv size={14} />
@@ -355,6 +365,7 @@ export const HubWindow: React.FC = () => {
           <button
             type="button"
             className={`hub-tab ${tab === "activity" ? "active" : ""}`}
+            onMouseDown={(e) => e.stopPropagation()}
             onClick={() => setTab("activity")}
           >
             <Activity size={14} />
@@ -362,7 +373,20 @@ export const HubWindow: React.FC = () => {
           </button>
         </nav>
 
+        <div className="hub-drag-spacer" data-tauri-drag-region />
+
         <div className="hub-toolbar-actions">
+          {onEnterGamingMode && (
+            <button
+              type="button"
+              className="glass-pill-btn"
+              onClick={onEnterGamingMode}
+              title="Entrar no Modo Gaming (Console Hub p/ Controle)"
+              aria-label="Entrar no Modo Gaming"
+            >
+              <Gamepad2 size={14} />
+            </button>
+          )}
           <button
             type="button"
             className="glass-pill-btn"
