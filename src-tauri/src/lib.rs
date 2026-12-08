@@ -4,29 +4,29 @@ pub mod models;
 pub mod transfer;
 
 use discovery::{
-    build_local_peer_snapshot, persist_pinned_peers, refresh_all_peers, spawn_discovery_services,
-    AppState,
+    build_local_peer_snapshot, persist_pinned_peers, persist_settings, refresh_all_peers,
+    scan_local_subnet, sorted_peers_snapshot, spawn_discovery_services, AppState,
 };
 use integrations::{
     android_bridge::{detect_android_tools, launch_android_action},
     streaming::{
-        get_local_streaming_readiness, probe_remote_streaming_host, smart_wake_and_stream,
-        trigger_assisted_install,
+        get_local_streaming_readiness, open_url_or_path, probe_remote_streaming_host,
+        smart_wake_and_stream, trigger_assisted_install,
     },
     wol::send_wake_on_lan,
 };
 use models::{
-    AndroidToolsStatus, ConnectionChannel, PeerDevice, PinnedPeerConfig, RemoteHostProbe,
-    StreamingReadiness, TransferActivity,
+    AndroidToolsStatus, AppSettings, ConnectionChannel, PeerDevice, PinnedPeerConfig,
+    RemoteHostProbe, StreamingReadiness, TransferActivity, LOCALSEND_PORT,
 };
 use serde::Serialize;
 use std::sync::Arc;
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Manager, PhysicalPosition, State,
+    AppHandle, Emitter, Manager, PhysicalPosition, State,
 };
-use transfer::{push_clipboard, send_files_streaming, spawn_transfer_server};
+use transfer::{downloads_sync_dir, push_clipboard, send_files_streaming, spawn_transfer_server};
 
 #[derive(Serialize)]
 pub struct BootstrapPayload {
@@ -35,20 +35,17 @@ pub struct BootstrapPayload {
     pub activities: Vec<TransferActivity>,
     pub streaming: StreamingReadiness,
     pub android_tools: AndroidToolsStatus,
+    pub settings: AppSettings,
 }
 
 #[tauri::command]
 async fn get_bootstrap_state(state: State<'_, Arc<AppState>>) -> Result<BootstrapPayload, String> {
     let local_device = build_local_peer_snapshot(&state).await;
-    let peers = {
-        let map = state.peers.read().await;
-        let mut v: Vec<PeerDevice> = map.values().cloned().collect();
-        v.sort_by(|a, b| b.online.cmp(&a.online).then_with(|| a.name.cmp(&b.name)));
-        v
-    };
+    let peers = sorted_peers_snapshot(&state).await;
     let activities = state.activities.read().await.clone();
     let streaming = get_local_streaming_readiness().await;
     let android_tools = detect_android_tools();
+    let settings = state.settings.read().await.clone();
 
     Ok(BootstrapPayload {
         local_device,
@@ -56,13 +53,66 @@ async fn get_bootstrap_state(state: State<'_, Arc<AppState>>) -> Result<Bootstra
         activities,
         streaming,
         android_tools,
+        settings,
     })
 }
 
 #[tauri::command]
-async fn refresh_ecosystem(state: State<'_, Arc<AppState>>) -> Result<BootstrapPayload, String> {
+async fn refresh_ecosystem(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<BootstrapPayload, String> {
+    scan_local_subnet(&state, &app).await;
     refresh_all_peers(&state).await;
     get_bootstrap_state(state).await
+}
+
+#[tauri::command]
+async fn set_auto_clipboard_sync(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    enabled: bool,
+) -> Result<AppSettings, String> {
+    let updated = {
+        let mut s = state.settings.write().await;
+        s.auto_clipboard_sync = enabled;
+        persist_settings(&s);
+        s.clone()
+    };
+    let _ = app.emit("sync://settings-updated", updated.clone());
+    Ok(updated)
+}
+
+#[tauri::command]
+async fn delete_peer(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    peer_id: String,
+) -> Result<Vec<PeerDevice>, String> {
+    let removed_ip = {
+        let mut map = state.peers.write().await;
+        map.remove(&peer_id).map(|p| p.ip)
+    };
+
+    {
+        let mut pinned = state.pinned.write().await;
+        pinned.retain(|p| {
+            if p.id == peer_id {
+                return false;
+            }
+            if let Some(ref rip) = removed_ip {
+                if &p.ip == rip {
+                    return false;
+                }
+            }
+            true
+        });
+        persist_pinned_peers(&pinned);
+    }
+
+    let list = sorted_peers_snapshot(&state).await;
+    let _ = app.emit("sync://peers-updated", list.clone());
+    Ok(list)
 }
 
 #[tauri::command]
@@ -88,6 +138,19 @@ async fn start_game_stream(
 ) -> Result<String, String> {
     let target_app = app_name.unwrap_or_else(|| "Desktop".to_string());
     smart_wake_and_stream(mac, ip, target_app).await
+}
+
+#[tauri::command]
+async fn open_sunshine_pin_page(ip: String) -> Result<String, String> {
+    let url = format!("https://{ip}:47990/pin");
+    open_url_or_path(&url)
+}
+
+#[tauri::command]
+async fn open_downloads_folder() -> Result<String, String> {
+    let dir = downloads_sync_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    open_url_or_path(&dir.to_string_lossy())
 }
 
 #[tauri::command]
@@ -117,12 +180,13 @@ async fn send_files_to_peer(
 
 #[tauri::command]
 async fn save_pinned_peer(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     peer: PinnedPeerConfig,
 ) -> Result<Vec<PeerDevice>, String> {
     {
         let mut pinned = state.pinned.write().await;
-        if let Some(existing) = pinned.iter_mut().find(|p| p.id == peer.id) {
+        if let Some(existing) = pinned.iter_mut().find(|p| p.id == peer.id || p.ip == peer.ip) {
             *existing = peer.clone();
         } else {
             pinned.push(peer.clone());
@@ -132,6 +196,22 @@ async fn save_pinned_peer(
 
     {
         let mut map = state.peers.write().await;
+        // Se havia outro registro com mesmo ID ou mesmo IP, substitui no lugar sem duplicar!
+        let duplicate_keys: Vec<String> = map
+            .iter()
+            .filter(|(k, v)| *k != &peer.id && v.ip == peer.ip)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in duplicate_keys {
+            map.remove(&k);
+        }
+
+        let channel = if peer.port == LOCALSEND_PORT {
+            ConnectionChannel::LocalSend
+        } else {
+            ConnectionChannel::PinnedHost
+        };
+
         map.insert(
             peer.id.clone(),
             PeerDevice {
@@ -140,7 +220,7 @@ async fn save_pinned_peer(
                 ip: peer.ip,
                 port: peer.port,
                 os: peer.os,
-                channel: ConnectionChannel::PinnedHost,
+                channel,
                 online: false,
                 latency_ms: None,
                 battery_percent: None,
@@ -149,15 +229,15 @@ async fn save_pinned_peer(
                 sunshine_running: false,
                 sunshine_variant: None,
                 moonlight_installed: false,
+                protocol: None,
                 last_seen_epoch: 0,
             },
         );
     }
 
     refresh_all_peers(&state).await;
-    let map = state.peers.read().await;
-    let mut list: Vec<PeerDevice> = map.values().cloned().collect();
-    list.sort_by(|a, b| b.online.cmp(&a.online).then_with(|| a.name.cmp(&b.name)));
+    let list = sorted_peers_snapshot(&state).await;
+    let _ = app.emit("sync://peers-updated", list.clone());
     Ok(list)
 }
 
@@ -175,12 +255,35 @@ async fn toggle_hub_window(app: AppHandle, force_open: Option<bool>) -> Result<(
             let _ = hub.show();
             #[cfg(target_os = "windows")]
             apply_hub_dwm_attributes(&hub);
+            #[cfg(target_os = "linux")]
+            apply_linux_kwin_blur();
             let _ = hub.set_focus();
         } else {
             let _ = hub.hide();
         }
     }
     Ok(())
+}
+
+/// Ativa o efeito nativo de blur do KDE Plasma / KWin (SteamOS Desktop Mode) na janela Hub via XWayland!
+#[cfg(target_os = "linux")]
+fn apply_linux_kwin_blur() {
+    use integrations::streaming::clean_host_command;
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        let _ = clean_host_command("xprop")
+            .args([
+                "-name",
+                "SyncSystems",
+                "-f",
+                "_KDE_NET_WM_BLUR_BEHIND_REGION",
+                "32c",
+                "-set",
+                "_KDE_NET_WM_BLUR_BEHIND_REGION",
+                "0",
+            ])
+            .output();
+    });
 }
 
 fn position_droplet_top_center(app: &AppHandle) {
@@ -218,16 +321,13 @@ unsafe extern "system" fn frameless_subclass_proc(
     };
 
     match umsg {
-        // Impede que o tao re-adicione WS_CAPTION / WS_SYSMENU em show(), setSize(), maximize(), etc.!
         WM_STYLECHANGING if wparam == (GWL_STYLE as usize) && lparam != 0 => {
             let ss = &mut *(lparam as *mut STYLESTRUCT);
             if uidsubclass == 1 {
-                // Droplet: pura WS_POPUP sem borda redimensionável
                 let forbidden =
                     WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
                 ss.styleNew = (ss.styleNew & !forbidden) | WS_POPUP;
             } else {
-                // Hub (uidsubclass == 2): remove WS_CAPTION e WS_SYSMENU p/ o DWM nunca pintar (- □ X)!
                 let forbidden = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
                 ss.styleNew = (ss.styleNew & !forbidden) | WS_POPUP;
             }
@@ -371,7 +471,6 @@ fn configure_windows_dwm_chrome(app: &AppHandle) {
         dwMask: WTNCA_NODRAWCAPTION | WTNCA_NODRAWICON | WTNCA_NOSYSMENU | WTNCA_NOMIRRORHELP,
     };
 
-    // 1. Droplet (Pílula)
     if let Some(drop_win) = app.get_webview_window("droplet") {
         if let Ok(hwnd_raw) = drop_win.hwnd() {
             let hwnd = hwnd_raw.0 as *mut c_void;
@@ -436,7 +535,6 @@ fn configure_windows_dwm_chrome(app: &AppHandle) {
         }
     }
 
-    // 2. Hub Principal
     if let Some(hub_win) = app.get_webview_window("hub") {
         apply_hub_dwm_attributes(&hub_win);
     }
@@ -444,8 +542,10 @@ fn configure_windows_dwm_chrome(app: &AppHandle) {
 
 fn setup_tray(app: &AppHandle, state: Arc<AppState>) -> Result<(), Box<dyn std::error::Error>> {
     let open_hub = MenuItem::with_id(app, "open_hub", "Abrir Painel SyncSystems", true, None::<&str>)?;
-    let toggle_drop = MenuItem::with_id(app, "toggle_drop", "Mostrar/Ocultar Gota no Topo", true, None::<&str>)?;
-    let wake_host = MenuItem::with_id(app, "wake_host", "⚡ Acordar Host Principal (WoL)", true, None::<&str>)?;
+    let toggle_drop =
+        MenuItem::with_id(app, "toggle_drop", "Mostrar/Ocultar Gota no Topo", true, None::<&str>)?;
+    let wake_host =
+        MenuItem::with_id(app, "wake_host", "⚡ Acordar Host Principal (WoL)", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Sair do SyncSystems", true, None::<&str>)?;
 
     let menu = Menu::with_items(app, &[&open_hub, &toggle_drop, &wake_host, &quit])?;
@@ -459,6 +559,8 @@ fn setup_tray(app: &AppHandle, state: Arc<AppState>) -> Result<(), Box<dyn std::
                     let _ = hub.show();
                     #[cfg(target_os = "windows")]
                     apply_hub_dwm_attributes(&hub);
+                    #[cfg(target_os = "linux")]
+                    apply_linux_kwin_blur();
                     let _ = hub.set_focus();
                 }
             }
@@ -501,6 +603,8 @@ fn setup_tray(app: &AppHandle, state: Arc<AppState>) -> Result<(), Box<dyn std::
                     let _ = hub.show();
                     #[cfg(target_os = "windows")]
                     apply_hub_dwm_attributes(&hub);
+                    #[cfg(target_os = "linux")]
+                    apply_linux_kwin_blur();
                     let _ = hub.set_focus();
                 }
             }
@@ -528,6 +632,8 @@ pub fn run() {
             position_droplet_top_center(&handle);
             #[cfg(target_os = "windows")]
             configure_windows_dwm_chrome(&handle);
+            #[cfg(target_os = "linux")]
+            apply_linux_kwin_blur();
             let _ = setup_tray(&handle, Arc::clone(&shared_state));
 
             spawn_transfer_server(handle.clone(), Arc::clone(&shared_state));
@@ -537,9 +643,13 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_bootstrap_state,
             refresh_ecosystem,
+            set_auto_clipboard_sync,
+            delete_peer,
             wake_peer,
             probe_streaming_host,
             start_game_stream,
+            open_sunshine_pin_page,
+            open_downloads_folder,
             install_streaming_component,
             push_clipboard_to_peer,
             send_files_to_peer,

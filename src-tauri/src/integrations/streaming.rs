@@ -7,6 +7,28 @@ use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
+/// Limpa variáveis injetadas pelo runtime do AppImage no Linux/SteamOS para que binários do sistema
+/// (como `flatpak`, `konsole`, `xdg-open` e `xprop`) usem as bibliotecas nativas do SteamOS.
+pub fn clean_host_command(program: &str) -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(program);
+    #[cfg(target_os = "linux")]
+    {
+        for var in [
+            "LD_LIBRARY_PATH",
+            "APPDIR",
+            "APPIMAGE",
+            "GIO_MODULE_DIR",
+            "GSETTINGS_SCHEMA_DIR",
+            "GTK_PATH",
+            "QT_PLUGIN_PATH",
+        ] {
+            cmd.env_remove(var);
+        }
+    }
+    cmd
+}
+
 pub async fn check_tcp_port(ip: &str, port: u16, timeout_ms: u64) -> Option<u64> {
     let addr = format!("{ip}:{port}");
     let start = Instant::now();
@@ -31,7 +53,10 @@ pub fn detect_sunshine_or_apollo() -> (bool, Option<String>) {
         ],
         _ => &[
             ("/usr/bin/sunshine", "Sunshine"),
-            ("/var/lib/flatpak/exports/bin/dev.lizardbyte.app.Sunshine", "Sunshine (Flatpak)"),
+            (
+                "/var/lib/flatpak/exports/bin/dev.lizardbyte.app.Sunshine",
+                "Sunshine (Flatpak)",
+            ),
         ],
     };
 
@@ -49,14 +74,13 @@ pub fn detect_sunshine_or_apollo() -> (bool, Option<String>) {
 }
 
 pub fn detect_moonlight_binary() -> Option<String> {
-    let candidates: &[&str] = match detect_local_os() {
+    let os = detect_local_os();
+    let candidates: &[&str] = match os {
         OsKind::Windows => &[
             r"C:\Program Files\Moonlight Game Streaming\Moonlight.exe",
             r"E:\Program Files\Moonlight Game Streaming\Moonlight.exe",
         ],
-        OsKind::Macos => &[
-            "/Applications/Moonlight.app/Contents/MacOS/Moonlight",
-        ],
+        OsKind::Macos => &["/Applications/Moonlight.app/Contents/MacOS/Moonlight"],
         _ => &[
             "/usr/bin/moonlight",
             "/usr/bin/moonlight-qt",
@@ -71,9 +95,21 @@ pub fn detect_moonlight_binary() -> Option<String> {
     }
 
     if let Some(home) = dirs::home_dir() {
-        let user_flatpak = home.join(".local/share/flatpak/exports/bin/com.moonlight_stream.Moonlight");
+        let user_flatpak =
+            home.join(".local/share/flatpak/exports/bin/com.moonlight_stream.Moonlight");
         if user_flatpak.exists() {
             return Some(user_flatpak.to_string_lossy().to_string());
+        }
+    }
+
+    if matches!(os, OsKind::Steamos | OsKind::Linux) && command_exists("flatpak") {
+        if let Ok(out) = clean_host_command("flatpak")
+            .args(["info", "com.moonlight_stream.Moonlight"])
+            .output()
+        {
+            if out.status.success() {
+                return Some("flatpak:com.moonlight_stream.Moonlight".to_string());
+            }
         }
     }
 
@@ -90,7 +126,7 @@ fn command_exists(bin: &str) -> bool {
     #[cfg(not(target_os = "windows"))]
     let checker = "which";
 
-    Command::new(checker)
+    clean_host_command(checker)
         .arg(bin)
         .output()
         .map(|o| o.status.success())
@@ -114,8 +150,8 @@ pub async fn get_local_streaming_readiness() -> StreamingReadiness {
             "brew install --cask moonlight".to_string(),
         ),
         OsKind::Steamos | OsKind::Linux => (
-            "flatpak install -y flathub dev.lizardbyte.app.Sunshine".to_string(),
-            "flatpak install -y flathub com.moonlight_stream.Moonlight".to_string(),
+            "flatpak install --user -y flathub dev.lizardbyte.app.Sunshine".to_string(),
+            "flatpak install --user -y flathub com.moonlight_stream.Moonlight".to_string(),
         ),
         _ => (
             "Instale Sunshine ou Apollo no Host".to_string(),
@@ -163,31 +199,49 @@ pub fn launch_moonlight_stream(host_ip: &str, app_name: &str) -> Result<String, 
     })?;
 
     if bin.contains("com.moonlight_stream.Moonlight") && command_exists("flatpak") {
-        Command::new("flatpak")
-            .args(["run", "com.moonlight_stream.Moonlight", "stream", host_ip, app_name])
-            .spawn()
+        let mut cmd = clean_host_command("flatpak");
+        if app_name == "__OPEN_UI__" {
+            cmd.args(["run", "com.moonlight_stream.Moonlight"]);
+        } else {
+            cmd.args([
+                "run",
+                "com.moonlight_stream.Moonlight",
+                "stream",
+                host_ip,
+                app_name,
+            ]);
+        }
+        cmd.spawn()
             .map_err(|e| format!("Falha ao abrir Moonlight via Flatpak: {e}"))?;
     } else {
-        Command::new(&bin)
-            .args(["stream", host_ip, app_name])
-            .spawn()
+        let mut cmd = clean_host_command(&bin);
+        if app_name != "__OPEN_UI__" {
+            cmd.args(["stream", host_ip, app_name]);
+        }
+        cmd.spawn()
             .map_err(|e| format!("Falha ao iniciar Moonlight ({bin}): {e}"))?;
     }
 
-    Ok(format!("Iniciando sessão Moonlight -> {host_ip} ({app_name})"))
+    if app_name == "__OPEN_UI__" {
+        Ok("Moonlight aberto para pareamento de PIN.".to_string())
+    } else {
+        Ok(format!("Iniciando sessão Moonlight -> {host_ip} ({app_name})"))
+    }
 }
 
-/// Acorda o host via Wake-on-LAN se necessário, aguarda Sunshine responder na porta 47989 e abre o Moonlight.
 pub async fn smart_wake_and_stream(
     mac: Option<String>,
     host_ip: String,
     app_name: String,
 ) -> Result<String, String> {
+    if app_name == "__OPEN_UI__" {
+        return launch_moonlight_stream(&host_ip, "__OPEN_UI__");
+    }
+
     let initial = probe_remote_streaming_host(&host_ip).await;
     if !initial.sunshine_http_open && !initial.sunshine_webui_open {
         if let Some(ref mac_addr) = mac {
             send_wake_on_lan(mac_addr, Some(&host_ip))?;
-            // Aguarda até 35s pelo boot e subida do Sunshine/Apollo
             let mut ready = false;
             for _ in 0..35 {
                 tokio::time::sleep(Duration::from_secs(1)).await;
@@ -199,12 +253,12 @@ pub async fn smart_wake_and_stream(
             }
             if !ready {
                 return Err(format!(
-                    "Magic Packet enviado para {mac_addr}, porém Sunshine/Apollo ainda não respondeu em {host_ip}:47989. Verifique se o Sunshine está instalado e com inicialização automática no host."
+                    "Magic Packet enviado para {mac_addr}, porém Sunshine/Apollo ainda não respondeu em {host_ip}:47989."
                 ));
             }
         } else {
             return Err(format!(
-                "Host {host_ip} não está respondendo nas portas 47989/47990 do Sunshine/Apollo e não há MAC Address salvo para Wake-on-LAN."
+                "Host {host_ip} não respondeu nas portas 47989/47990 e não há MAC salvo para Wake-on-LAN."
             ));
         }
     }
@@ -212,20 +266,60 @@ pub async fn smart_wake_and_stream(
     launch_moonlight_stream(&host_ip, &app_name)
 }
 
-/// Dispara instalação assistida via gerenciador nativo da plataforma (winget / brew / flatpak).
+/// Abre uma URL ou pasta usando o utilitário nativo do SO (com ambiente limpo no AppImage).
+pub fn open_url_or_path(target: &str) -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(target)
+            .spawn()
+            .map_err(|e| format!("Erro ao abrir '{target}': {e}"))?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("cmd")
+            .args(["/C", "start", "", target])
+            .spawn()
+            .map_err(|e| format!("Erro ao abrir '{target}': {e}"))?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        clean_host_command("xdg-open")
+            .arg(target)
+            .spawn()
+            .map_err(|e| format!("Erro ao abrir '{target}': {e}"))?;
+    }
+    Ok(format!("Aberto: {target}"))
+}
+
+/// Dispara instalação assistida via gerenciador nativo da plataforma (winget / brew / flatpak --user).
 pub fn trigger_assisted_install(component: &str) -> Result<String, String> {
     let os = detect_local_os();
     match (os, component) {
         (OsKind::Windows, "sunshine") => {
             Command::new("cmd")
-                .args(["/C", "start", "powershell", "-NoExit", "-Command", "winget install -e --id LizardByte.Sunshine"])
+                .args([
+                    "/C",
+                    "start",
+                    "powershell",
+                    "-NoExit",
+                    "-Command",
+                    "winget install -e --id LizardByte.Sunshine",
+                ])
                 .spawn()
                 .map_err(|e| format!("Erro ao iniciar instalador winget: {e}"))?;
             Ok("Instalador do Sunshine aberto via winget no PowerShell.".into())
         }
         (OsKind::Windows, "moonlight") => {
             Command::new("cmd")
-                .args(["/C", "start", "powershell", "-NoExit", "-Command", "winget install -e --id MoonlightGameStreamingProject.Moonlight"])
+                .args([
+                    "/C",
+                    "start",
+                    "powershell",
+                    "-NoExit",
+                    "-Command",
+                    "winget install -e --id MoonlightGameStreamingProject.Moonlight",
+                ])
                 .spawn()
                 .map_err(|e| format!("Erro ao iniciar instalador winget: {e}"))?;
             Ok("Instalador do Moonlight aberto via winget no PowerShell.".into())
@@ -243,12 +337,31 @@ pub fn trigger_assisted_install(component: &str) -> Result<String, String> {
             Ok("Instalando Moonlight via Homebrew no Terminal do macOS.".into())
         }
         (OsKind::Steamos | OsKind::Linux, "moonlight") => {
-            Command::new("flatpak")
-                .args(["install", "-y", "flathub", "com.moonlight_stream.Moonlight"])
-                .spawn()
-                .map_err(|e| format!("Erro ao iniciar flatpak install: {e}"))?;
-            Ok("Instalando Moonlight via Flatpak (Flathub).".into())
+            // No SteamOS existem dois remotes 'flathub' (system e user); '--user' elimina a ambiguidade e dispensa sudo!
+            let script = "echo '=== SyncSystems: Instalando Moonlight via Flathub (User) ==='; flatpak install --user -y flathub com.moonlight_stream.Moonlight; echo ''; echo 'Concluído! Clique em Atualizar no SyncSystems.'; sleep 4";
+            if command_exists("konsole") {
+                clean_host_command("konsole")
+                    .args(["-e", "bash", "-c", script])
+                    .spawn()
+                    .map_err(|e| format!("Erro ao abrir Konsole p/ instalar Moonlight: {e}"))?;
+                Ok("Konsole aberto instalando o Moonlight via Flathub (--user)!".into())
+            } else {
+                clean_host_command("flatpak")
+                    .args([
+                        "install",
+                        "--user",
+                        "-y",
+                        "--noninteractive",
+                        "flathub",
+                        "com.moonlight_stream.Moonlight",
+                    ])
+                    .spawn()
+                    .map_err(|e| format!("Erro ao iniciar flatpak install --user: {e}"))?;
+                Ok("Instalando Moonlight em segundo plano via Flatpak (--user)...".into())
+            }
         }
-        _ => Err(format!("Instalação automática de '{component}' não mapeada para este SO.")),
+        _ => Err(format!(
+            "Instalação automática de '{component}' não mapeada para este SO."
+        )),
     }
 }
