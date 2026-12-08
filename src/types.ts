@@ -91,4 +91,6 @@ export interface BootstrapPayload {
   streaming: StreamingReadiness;
   android_tools: AndroidToolsStatus;
   settings: AppSettings;
+  /** true quando o processo foi aberto no Gaming Mode do Steam Deck (gamescope) ou via --gaming/--deck */
+  gaming_mode: boolean;
 }

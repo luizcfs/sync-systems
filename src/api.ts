@@ -89,6 +89,7 @@ const MOCK_BOOTSTRAP: BootstrapPayload = {
   settings: {
     auto_clipboard_sync: false,
   },
+  gaming_mode: false,
 };
 
 export async function fetchBootstrap(): Promise<BootstrapPayload> {
@@ -203,6 +204,21 @@ export async function toggleHubWindow(forceOpen?: boolean): Promise<void> {
     return;
   }
   return invoke<void>("toggle_hub_window", { forceOpen: forceOpen ?? null });
+}
+
+/** Consulta leve (sem varrer a rede) se o backend detectou o Gaming Mode (gamescope / --gaming). */
+export async function getGamingModeFlag(): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return invoke<boolean>("get_gaming_mode");
+}
+
+/** Encerra o SyncSystems por completo ("Sair para a Steam" no Gaming Mode). */
+export async function exitApp(): Promise<void> {
+  if (!isTauriRuntime()) {
+    console.info("[Preview] exitApp() ignorado fora do Tauri.");
+    return;
+  }
+  return invoke<void>("exit_app");
 }
 
 export async function subscribeSyncEvents(handlers: {
