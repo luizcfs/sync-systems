@@ -24,6 +24,19 @@ pub enum ConnectionChannel {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppSettings {
+    pub auto_clipboard_sync: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            auto_clipboard_sync: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerDevice {
     pub id: String,
     pub name: String,
@@ -39,6 +52,8 @@ pub struct PeerDevice {
     pub sunshine_running: bool,
     pub sunshine_variant: Option<String>,
     pub moonlight_installed: bool,
+    #[serde(default)]
+    pub protocol: Option<String>, // "http" | "https" (usado p/ LocalSend v2)
     pub last_seen_epoch: i64,
 }
 

@@ -1,11 +1,13 @@
-use crate::integrations::streaming::{check_tcp_port, detect_moonlight_binary, detect_sunshine_or_apollo};
+use crate::integrations::streaming::{
+    check_tcp_port, detect_moonlight_binary, detect_sunshine_or_apollo,
+};
 use crate::models::{
-    ConnectionChannel, OsKind, PeerDevice, PinnedPeerConfig, TransferActivity, LOCALSEND_PORT,
-    SYNCSYSTEMS_PORT,
+    AppSettings, ConnectionChannel, OsKind, PeerDevice, PinnedPeerConfig, TransferActivity,
+    LOCALSEND_PORT, SYNCSYSTEMS_PORT,
 };
 use chrono::Utc;
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -16,7 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 use tokio::net::UdpSocket;
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, Semaphore};
 
 pub struct AppState {
     pub local_id: String,
@@ -24,6 +26,8 @@ pub struct AppState {
     pub peers: RwLock<HashMap<String, PeerDevice>>,
     pub pinned: RwLock<Vec<PinnedPeerConfig>>,
     pub activities: RwLock<Vec<TransferActivity>>,
+    pub settings: RwLock<AppSettings>,
+    pub last_observed_clipboard: RwLock<String>,
     pub http_client: reqwest::Client,
 }
 
@@ -42,12 +46,14 @@ impl AppState {
         };
 
         let local_name = sysinfo::System::host_name().unwrap_or_else(|| "SyncNode".to_string());
-        let pinned_list = load_or_seed_pinned_peers(&config_dir);
+        let pinned_list = load_pinned_peers(&config_dir);
+        let settings = load_settings(&config_dir);
 
         let local_ip = current_lan_ip();
+        let local_os = detect_local_os();
         let mut initial_peers = HashMap::new();
         for p in &pinned_list {
-            if p.ip == local_ip {
+            if is_self_peer(&p.ip, p.os, &p.name, &local_ip, local_os, &local_name) {
                 continue;
             }
             initial_peers.insert(
@@ -58,7 +64,11 @@ impl AppState {
                     ip: p.ip.clone(),
                     port: p.port,
                     os: p.os,
-                    channel: ConnectionChannel::PinnedHost,
+                    channel: if p.port == LOCALSEND_PORT {
+                        ConnectionChannel::LocalSend
+                    } else {
+                        ConnectionChannel::PinnedHost
+                    },
                     online: false,
                     latency_ms: None,
                     battery_percent: None,
@@ -67,13 +77,14 @@ impl AppState {
                     sunshine_running: false,
                     sunshine_variant: None,
                     moonlight_installed: false,
+                    protocol: None,
                     last_seen_epoch: 0,
                 },
             );
         }
 
         let http_client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(4))
             .danger_accept_invalid_certs(true)
             .build()
             .unwrap_or_default();
@@ -84,9 +95,31 @@ impl AppState {
             peers: RwLock::new(initial_peers),
             pinned: RwLock::new(pinned_list),
             activities: RwLock::new(Vec::new()),
+            settings: RwLock::new(settings),
+            last_observed_clipboard: RwLock::new(String::new()),
             http_client,
         })
     }
+}
+
+fn is_self_peer(
+    peer_ip: &str,
+    peer_os: OsKind,
+    peer_name: &str,
+    local_ip: &str,
+    local_os: OsKind,
+    local_name: &str,
+) -> bool {
+    if peer_ip == local_ip || peer_ip == "127.0.0.1" || peer_ip == "localhost" {
+        return true;
+    }
+    if peer_os == local_os && peer_name.eq_ignore_ascii_case(local_name) {
+        return true;
+    }
+    if local_os == OsKind::Steamos && peer_ip.eq_ignore_ascii_case("steamdeck.local") {
+        return true;
+    }
+    false
 }
 
 pub fn config_dir_path() -> PathBuf {
@@ -95,62 +128,38 @@ pub fn config_dir_path() -> PathBuf {
         .join(".syncsystems")
 }
 
-fn load_or_seed_pinned_peers(config_dir: &PathBuf) -> Vec<PinnedPeerConfig> {
+fn load_pinned_peers(config_dir: &PathBuf) -> Vec<PinnedPeerConfig> {
     let peers_file = config_dir.join("peers.json");
     if let Ok(raw) = fs::read_to_string(&peers_file) {
         if let Ok(parsed) = serde_json::from_str::<Vec<PinnedPeerConfig>>(&raw) {
-            if !parsed.is_empty() {
-                return parsed;
-            }
+            return parsed;
         }
     }
-
-    // Templates genéricos iniciais (IPs/MACs reais ficam somente em ~/.syncsystems/peers.json local do usuário)
-    let seeded = vec![
-        PinnedPeerConfig {
-            id: "preset-windows-host".to_string(),
-            name: "Desktop Gaming Host".to_string(),
-            ip: "gaming-pc.local".to_string(),
-            port: SYNCSYSTEMS_PORT,
-            os: OsKind::Windows,
-            mac_address: None,
-        },
-        PinnedPeerConfig {
-            id: "preset-macbook".to_string(),
-            name: "MacBook Air".to_string(),
-            ip: "macbook.local".to_string(),
-            port: SYNCSYSTEMS_PORT,
-            os: OsKind::Macos,
-            mac_address: None,
-        },
-        PinnedPeerConfig {
-            id: "preset-steamdeck-oled".to_string(),
-            name: "Steam Deck OLED".to_string(),
-            ip: "steamdeck.local".to_string(),
-            port: SYNCSYSTEMS_PORT,
-            os: OsKind::Steamos,
-            mac_address: None,
-        },
-        PinnedPeerConfig {
-            id: "preset-android".to_string(),
-            name: "Android (LocalSend)".to_string(),
-            ip: "android.local".to_string(),
-            port: LOCALSEND_PORT,
-            os: OsKind::Android,
-            mac_address: None,
-        },
-    ];
-
-    if let Ok(json) = serde_json::to_string_pretty(&seeded) {
-        let _ = fs::write(&peers_file, json);
-    }
-    seeded
+    // Sem presets fantasmas (.local): a descoberta mDNS + varredura rápida /24 encontra apenas dispositivos reais!
+    Vec::new()
 }
 
 pub fn persist_pinned_peers(list: &[PinnedPeerConfig]) {
     let peers_file = config_dir_path().join("peers.json");
     if let Ok(json) = serde_json::to_string_pretty(list) {
         let _ = fs::write(peers_file, json);
+    }
+}
+
+fn load_settings(config_dir: &PathBuf) -> AppSettings {
+    let file = config_dir.join("settings.json");
+    if let Ok(raw) = fs::read_to_string(&file) {
+        if let Ok(parsed) = serde_json::from_str::<AppSettings>(&raw) {
+            return parsed;
+        }
+    }
+    AppSettings::default()
+}
+
+pub fn persist_settings(settings: &AppSettings) {
+    let file = config_dir_path().join("settings.json");
+    if let Ok(json) = serde_json::to_string_pretty(settings) {
+        let _ = fs::write(file, json);
     }
 }
 
@@ -209,7 +218,10 @@ pub fn read_local_battery() -> (Option<u8>, Option<bool>) {
             if let Ok(cap_str) = fs::read_to_string(&cap_path) {
                 if let Ok(pct) = cap_str.trim().parse::<u8>() {
                     let charging = fs::read_to_string(&status_path)
-                        .map(|s| s.to_lowercase().contains("charging") && !s.to_lowercase().contains("discharging"))
+                        .map(|s| {
+                            s.to_lowercase().contains("charging")
+                                && !s.to_lowercase().contains("discharging")
+                        })
                         .unwrap_or(false);
                     return (Some(pct), Some(charging));
                 }
@@ -252,17 +264,24 @@ pub async fn build_local_peer_snapshot(state: &AppState) -> PeerDevice {
         sunshine_running,
         sunshine_variant,
         moonlight_installed,
+        protocol: Some("http".to_string()),
         last_seen_epoch: Utc::now().timestamp(),
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct LocalSendMulticastDto {
-    alias: Option<String>,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalSendAnnouncementDto {
+    pub alias: String,
+    pub version: String,
+    #[serde(rename = "deviceModel")]
+    pub device_model: Option<String>,
     #[serde(rename = "deviceType")]
-    device_type: Option<String>,
-    port: Option<u16>,
-    fingerprint: Option<String>,
+    pub device_type: Option<String>,
+    pub fingerprint: String,
+    pub port: Option<u16>,
+    pub protocol: Option<String>,
+    pub download: Option<bool>,
+    pub announce: Option<bool>,
 }
 
 pub fn spawn_discovery_services(app: AppHandle, state: Arc<AppState>) {
@@ -307,6 +326,9 @@ pub fn spawn_discovery_services(app: AppHandle, state: Arc<AppState>) {
                         }
                         if let Some(addr) = info.get_addresses_v4().iter().next() {
                             let peer_ip = addr.to_string();
+                            if peer_ip == current_lan_ip() {
+                                continue;
+                            }
                             let peer_name = info
                                 .get_property_val_str("name")
                                 .unwrap_or("SyncNode")
@@ -333,6 +355,7 @@ pub fn spawn_discovery_services(app: AppHandle, state: Arc<AppState>) {
                                     port,
                                     peer_os,
                                     ConnectionChannel::LanMdns,
+                                    Some("http".to_string()),
                                 )
                                 .await;
                             });
@@ -343,13 +366,40 @@ pub fn spawn_discovery_services(app: AppHandle, state: Arc<AppState>) {
         }
     });
 
-    // 2. Listener Multicast LocalSend v2 (224.0.0.167:53317) para descobrir S25 Ultra automaticamente!
+    // 2. Multicast LocalSend v2 (Escuta + Anúncio ativo 224.0.0.167:53317 para o S25 Ultra nos ver na hora!)
     let state_ls = Arc::clone(&state);
     let app_ls = app.clone();
     tauri::async_runtime::spawn(async move {
+        let multicast_ip = Ipv4Addr::new(224, 0, 0, 167);
         let bind_addr = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, LOCALSEND_PORT);
         if let Ok(sock) = UdpSocket::bind(bind_addr).await {
-            let _ = sock.join_multicast_v4(Ipv4Addr::new(224, 0, 0, 167), Ipv4Addr::UNSPECIFIED);
+            let _ = sock.join_multicast_v4(multicast_ip, Ipv4Addr::UNSPECIFIED);
+            let sock = Arc::new(sock);
+
+            // Anúncio periódico p/ o app LocalSend do Android encontrar Mac/Windows/Deck automaticamente
+            let sock_tx = Arc::clone(&sock);
+            let st_tx = Arc::clone(&state_ls);
+            tauri::async_runtime::spawn(async move {
+                let dest = SocketAddrV4::new(multicast_ip, LOCALSEND_PORT);
+                loop {
+                    let msg = LocalSendAnnouncementDto {
+                        alias: st_tx.local_name.clone(),
+                        version: "2.1".to_string(),
+                        device_model: Some("SyncSystems".to_string()),
+                        device_type: Some("desktop".to_string()),
+                        fingerprint: st_tx.local_id.clone(),
+                        port: Some(LOCALSEND_PORT),
+                        protocol: Some("http".to_string()),
+                        download: Some(false),
+                        announce: Some(true),
+                    };
+                    if let Ok(bytes) = serde_json::to_vec(&msg) {
+                        let _ = sock_tx.send_to(&bytes, dest).await;
+                    }
+                    tokio::time::sleep(Duration::from_secs(12)).await;
+                }
+            });
+
             let mut buf = [0u8; 4096];
             loop {
                 if let Ok((len, src)) = sock.recv_from(&mut buf).await {
@@ -357,23 +407,27 @@ pub fn spawn_discovery_services(app: AppHandle, state: Arc<AppState>) {
                     if src_ip == current_lan_ip() {
                         continue;
                     }
-                    if let Ok(dto) = serde_json::from_slice::<LocalSendMulticastDto>(&buf[..len]) {
+                    if let Ok(dto) =
+                        serde_json::from_slice::<LocalSendAnnouncementDto>(&buf[..len])
+                    {
+                        if dto.fingerprint == state_ls.local_id {
+                            continue;
+                        }
                         let os = match dto.device_type.as_deref() {
                             Some("mobile") => OsKind::Android,
                             _ => OsKind::Unknown,
                         };
-                        let alias = dto.alias.unwrap_or_else(|| format!("LocalSend ({src_ip})"));
-                        let id = dto.fingerprint.unwrap_or_else(|| format!("localsend-{src_ip}"));
                         let port = dto.port.unwrap_or(LOCALSEND_PORT);
                         upsert_discovered_peer(
                             &state_ls,
                             &app_ls,
-                            id,
-                            alias,
+                            dto.fingerprint,
+                            dto.alias,
                             src_ip,
                             port,
                             os,
                             ConnectionChannel::LocalSend,
+                            dto.protocol,
                         )
                         .await;
                     }
@@ -382,25 +436,133 @@ pub fn spawn_discovery_services(app: AppHandle, state: Arc<AppState>) {
         }
     });
 
-    // 3. Loop periódico de Health Probe (5s) p/ Pinned Hosts, Cross-Subnet e Sunshine
+    // 3. Varredura TCP rápida /24 (atravessa firewalld do SteamOS sem precisar de UDP mDNS!) + Health Probe
     let state_probe = Arc::clone(&state);
     let app_probe = app;
     tauri::async_runtime::spawn(async move {
+        let mut tick: u64 = 0;
         loop {
+            if tick % 6 == 0 {
+                // Roda no segundo 0 e depois a cada 30s (~1s de duração c/ 64 conexões concorrentes)
+                scan_local_subnet(&state_probe, &app_probe).await;
+            }
             refresh_all_peers(&state_probe).await;
-            let snapshot: Vec<PeerDevice> = {
-                let map = state_probe.peers.read().await;
-                let mut list: Vec<PeerDevice> = map.values().cloned().collect();
-                list.sort_by(|a, b| b.online.cmp(&a.online).then_with(|| a.name.cmp(&b.name)));
-                list
-            };
+            let snapshot = sorted_peers_snapshot(&state_probe).await;
             let _ = app_probe.emit("sync://peers-updated", snapshot);
+            tick = tick.wrapping_add(1);
             tokio::time::sleep(Duration::from_secs(5)).await;
         }
     });
 }
 
-async fn upsert_discovered_peer(
+/// Varredura TCP assíncrona ultra-leve na sub-rede /24 local (portas 53319 SyncSystems e 53317 LocalSend).
+/// Permite que o Steam Deck encontre Mac, Windows e S25 Ultra em ~1 segundo mesmo com firewalld ativo!
+pub async fn scan_local_subnet(state: &Arc<AppState>, app: &AppHandle) {
+    let local_ip = current_lan_ip();
+    let Ok(ipv4) = local_ip.parse::<Ipv4Addr>() else {
+        return;
+    };
+    if ipv4.is_loopback() {
+        return;
+    }
+    let octets = ipv4.octets();
+    let sem = Arc::new(Semaphore::new(64));
+    let mut handles = Vec::with_capacity(254);
+
+    for host in 1u8..=254u8 {
+        if host == octets[3] {
+            continue;
+        }
+        let target_ip = format!("{}.{}.{}.{}", octets[0], octets[1], octets[2], host);
+        let sem_clone = Arc::clone(&sem);
+        let st = Arc::clone(state);
+        let ah = app.clone();
+
+        handles.push(tokio::spawn(async move {
+            let Ok(_permit) = sem_clone.acquire().await else {
+                return;
+            };
+            // 1. Checa SyncSystems Desktop (:53319)
+            if check_tcp_port(&target_ip, SYNCSYSTEMS_PORT, 260)
+                .await
+                .is_some()
+            {
+                let url = format!("http://{target_ip}:{SYNCSYSTEMS_PORT}/api/v1/info");
+                if let Ok(resp) = st
+                    .http_client
+                    .get(&url)
+                    .timeout(Duration::from_millis(700))
+                    .send()
+                    .await
+                {
+                    if let Ok(info) = resp.json::<PeerDevice>().await {
+                        if info.id != st.local_id {
+                            upsert_discovered_peer(
+                                &st,
+                                &ah,
+                                info.id,
+                                info.name,
+                                target_ip,
+                                SYNCSYSTEMS_PORT,
+                                info.os,
+                                ConnectionChannel::LanMdns,
+                                Some("http".to_string()),
+                            )
+                            .await;
+                            return;
+                        }
+                    }
+                }
+            }
+
+            // 2. Checa LocalSend Android (:53317 HTTPS ou HTTP)
+            if check_tcp_port(&target_ip, LOCALSEND_PORT, 260)
+                .await
+                .is_some()
+            {
+                for scheme in ["https", "http"] {
+                    let url =
+                        format!("{scheme}://{target_ip}:{LOCALSEND_PORT}/api/localsend/v2/info");
+                    if let Ok(resp) = st
+                        .http_client
+                        .get(&url)
+                        .timeout(Duration::from_millis(800))
+                        .send()
+                        .await
+                    {
+                        if let Ok(dto) = resp.json::<LocalSendAnnouncementDto>().await {
+                            if dto.fingerprint != st.local_id {
+                                let os = match dto.device_type.as_deref() {
+                                    Some("mobile") => OsKind::Android,
+                                    _ => OsKind::Unknown,
+                                };
+                                upsert_discovered_peer(
+                                    &st,
+                                    &ah,
+                                    dto.fingerprint,
+                                    dto.alias,
+                                    target_ip,
+                                    LOCALSEND_PORT,
+                                    os,
+                                    ConnectionChannel::LocalSend,
+                                    Some(scheme.to_string()),
+                                )
+                                .await;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }));
+    }
+
+    for h in handles {
+        let _ = h.await;
+    }
+}
+
+pub async fn upsert_discovered_peer(
     state: &Arc<AppState>,
     app: &AppHandle,
     id: String,
@@ -409,23 +571,33 @@ async fn upsert_discovered_peer(
     port: u16,
     os: OsKind,
     channel: ConnectionChannel,
+    protocol: Option<String>,
 ) {
+    if id == state.local_id || ip == current_lan_ip() {
+        return;
+    }
+
     let mut map = state.peers.write().await;
 
-    // Se já tínhamos um preset do mesmo SO ou mesmo IP (ex: S25 Ultra ou MacBook Air M5), atualizamos no lugar!
+    // Mescla por IP ou ID já existente para nunca duplicar cards!
     let matching_key = map
         .iter()
-        .find(|(_, p)| p.ip == ip || (p.id.starts_with("preset-") && p.os == os))
+        .find(|(k, p)| *k == &id || p.ip == ip)
         .map(|(k, _)| k.clone());
 
     let key = matching_key.unwrap_or_else(|| id.clone());
     let existing_mac = map.get(&key).and_then(|p| p.mac_address.clone());
+    let preserved_name = map
+        .get(&key)
+        .filter(|p| p.channel == ConnectionChannel::PinnedHost && !p.name.is_empty())
+        .map(|p| p.name.clone())
+        .unwrap_or(name);
 
     map.insert(
         key.clone(),
         PeerDevice {
             id: key,
-            name,
+            name: preserved_name,
             ip,
             port,
             os,
@@ -438,14 +610,21 @@ async fn upsert_discovered_peer(
             sunshine_running: false,
             sunshine_variant: None,
             moonlight_installed: false,
+            protocol,
             last_seen_epoch: Utc::now().timestamp(),
         },
     );
 
+    drop(map);
+    let list = sorted_peers_snapshot(state).await;
+    let _ = app.emit("sync://peers-updated", list);
+}
+
+pub async fn sorted_peers_snapshot(state: &Arc<AppState>) -> Vec<PeerDevice> {
+    let map = state.peers.read().await;
     let mut list: Vec<PeerDevice> = map.values().cloned().collect();
     list.sort_by(|a, b| b.online.cmp(&a.online).then_with(|| a.name.cmp(&b.name)));
-    drop(map);
-    let _ = app.emit("sync://peers-updated", list);
+    list
 }
 
 pub async fn refresh_all_peers(state: &Arc<AppState>) {
@@ -459,37 +638,66 @@ pub async fn refresh_all_peers(state: &Arc<AppState>) {
     };
 
     for (key, mut peer) in entries {
-        let info_url = format!("http://{}:{}/api/v1/info", peer.ip, peer.port);
         let started = Instant::now();
         let mut updated = false;
 
-        if let Ok(resp) = state
-            .http_client
-            .get(&info_url)
-            .timeout(Duration::from_millis(850))
-            .send()
-            .await
-        {
-            if let Ok(remote_info) = resp.json::<PeerDevice>().await {
-                peer.online = true;
-                peer.latency_ms = Some(started.elapsed().as_millis() as u64);
-                peer.name = remote_info.name;
-                peer.os = remote_info.os;
-                peer.battery_percent = remote_info.battery_percent;
-                peer.charging = remote_info.charging;
-                peer.sunshine_running = remote_info.sunshine_running;
-                peer.sunshine_variant = remote_info.sunshine_variant;
-                peer.moonlight_installed = remote_info.moonlight_installed;
-                if peer.mac_address.is_none() {
-                    peer.mac_address = remote_info.mac_address;
+        if peer.channel != ConnectionChannel::LocalSend && peer.port != LOCALSEND_PORT {
+            let info_url = format!("http://{}:{}/api/v1/info", peer.ip, peer.port);
+            if let Ok(resp) = state
+                .http_client
+                .get(&info_url)
+                .timeout(Duration::from_millis(850))
+                .send()
+                .await
+            {
+                if let Ok(remote_info) = resp.json::<PeerDevice>().await {
+                    peer.online = true;
+                    peer.latency_ms = Some(started.elapsed().as_millis() as u64);
+                    peer.os = remote_info.os;
+                    peer.battery_percent = remote_info.battery_percent;
+                    peer.charging = remote_info.charging;
+                    peer.sunshine_running = remote_info.sunshine_running;
+                    peer.sunshine_variant = remote_info.sunshine_variant;
+                    peer.moonlight_installed = remote_info.moonlight_installed;
+                    if peer.mac_address.is_none() {
+                        peer.mac_address = remote_info.mac_address;
+                    }
+                    peer.last_seen_epoch = Utc::now().timestamp();
+                    updated = true;
                 }
-                peer.last_seen_epoch = Utc::now().timestamp();
-                updated = true;
+            }
+        }
+
+        if !updated && (peer.channel == ConnectionChannel::LocalSend || peer.port == LOCALSEND_PORT)
+        {
+            let schemes = if peer.protocol.as_deref() == Some("http") {
+                ["http", "https"]
+            } else {
+                ["https", "http"]
+            };
+            for scheme in schemes {
+                let ls_url = format!("{scheme}://{}:{}/api/localsend/v2/info", peer.ip, peer.port);
+                if let Ok(resp) = state
+                    .http_client
+                    .get(&ls_url)
+                    .timeout(Duration::from_millis(850))
+                    .send()
+                    .await
+                {
+                    if let Ok(dto) = resp.json::<LocalSendAnnouncementDto>().await {
+                        peer.online = true;
+                        peer.latency_ms = Some(started.elapsed().as_millis() as u64);
+                        peer.name = dto.alias;
+                        peer.protocol = Some(scheme.to_string());
+                        peer.last_seen_epoch = Utc::now().timestamp();
+                        updated = true;
+                        break;
+                    }
+                }
             }
         }
 
         if !updated {
-            // Fallback: testa Sunshine (47989), LocalSend (53317) ou SSH (22) para detectar host ativo mesmo sem o daemon aberto!
             let (sunshine_lat, ls_lat, ssh_lat) = tokio::join!(
                 check_tcp_port(&peer.ip, 47989, 500),
                 check_tcp_port(&peer.ip, LOCALSEND_PORT, 500),
