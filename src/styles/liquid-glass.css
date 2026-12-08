@@ -292,6 +292,16 @@ button:disabled {
   border-radius: 8px;
 }
 
+/* No SteamOS / KDE Plasma KWin o blur _KDE_NET_WM_BLUR_BEHIND_REGION brilha c/ fundo translúcido calibrado */
+.hub-shell[data-os="steamos"],
+.hub-shell[data-os="linux"] {
+  border-radius: 16px;
+  background:
+    radial-gradient(90% 75% at 15% 0%, rgba(56, 189, 248, 0.2), transparent 65%),
+    radial-gradient(80% 70% at 90% 100%, rgba(59, 130, 246, 0.18), transparent 65%),
+    rgba(10, 15, 26, 0.56);
+}
+
 .hub-titlebar {
   height: 54px;
   padding: 0 18px;
@@ -383,6 +393,18 @@ button:disabled {
 .glass-pill-btn.primary {
   background: linear-gradient(135deg, rgba(86, 204, 242, 0.42), rgba(47, 128, 237, 0.52));
   border-color: rgba(135, 224, 255, 0.55);
+}
+
+.glass-pill-btn.emerald-active {
+  background: linear-gradient(135deg, rgba(16, 185, 129, 0.36), rgba(52, 211, 153, 0.28));
+  border-color: rgba(52, 211, 153, 0.65);
+  color: #ecfdf5;
+}
+
+.glass-pill-btn.danger:hover:not(:disabled) {
+  background: rgba(244, 63, 94, 0.24);
+  border-color: rgba(251, 113, 133, 0.55);
+  color: #ffe4e6;
 }
 
 .hub-content {

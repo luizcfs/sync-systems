@@ -2,6 +2,10 @@ export type OsKind = "macos" | "windows" | "steamos" | "linux" | "android" | "un
 
 export type ConnectionChannel = "lan_mdns" | "local_send" | "pinned_host" | "tailscale";
 
+export interface AppSettings {
+  auto_clipboard_sync: boolean;
+}
+
 export interface PeerDevice {
   id: string;
   name: string;
@@ -17,6 +21,7 @@ export interface PeerDevice {
   sunshine_running: boolean;
   sunshine_variant: string | null;
   moonlight_installed: boolean;
+  protocol?: string | null;
   last_seen_epoch: number;
 }
 
@@ -85,4 +90,5 @@ export interface BootstrapPayload {
   activities: TransferActivity[];
   streaming: StreamingReadiness;
   android_tools: AndroidToolsStatus;
+  settings: AppSettings;
 }

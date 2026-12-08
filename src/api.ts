@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import type {
+  AppSettings,
   BootstrapPayload,
   PeerDevice,
   PinnedPeerConfig,
@@ -28,7 +29,7 @@ const MOCK_BOOTSTRAP: BootstrapPayload = {
     mac_address: null,
     sunshine_running: false,
     sunshine_variant: null,
-    moonlight_installed: false,
+    moonlight_installed: true,
     last_seen_epoch: Date.now() / 1000,
   },
   peers: [
@@ -44,8 +45,8 @@ const MOCK_BOOTSTRAP: BootstrapPayload = {
       battery_percent: null,
       charging: null,
       mac_address: "00:53:00:12:34:56",
-      sunshine_running: false,
-      sunshine_variant: null,
+      sunshine_running: true,
+      sunshine_variant: "Sunshine",
       moonlight_installed: false,
       last_seen_epoch: Date.now() / 1000,
     },
@@ -56,26 +57,9 @@ const MOCK_BOOTSTRAP: BootstrapPayload = {
       port: 53319,
       os: "steamos",
       channel: "lan_mdns",
-      online: false,
-      latency_ms: null,
-      battery_percent: 78,
-      charging: false,
-      mac_address: null,
-      sunshine_running: false,
-      sunshine_variant: null,
-      moonlight_installed: true,
-      last_seen_epoch: 0,
-    },
-    {
-      id: "preset-android",
-      name: "Android (LocalSend)",
-      ip: "android.local",
-      port: 53317,
-      os: "android",
-      channel: "local_send",
       online: true,
-      latency_ms: 8,
-      battery_percent: 84,
+      latency_ms: 5,
+      battery_percent: 78,
       charging: false,
       mac_address: null,
       sunshine_running: false,
@@ -91,8 +75,8 @@ const MOCK_BOOTSTRAP: BootstrapPayload = {
     host_variant: null,
     host_running: false,
     web_ui_port: 47990,
-    client_installed: false,
-    client_binary_path: null,
+    client_installed: true,
+    client_binary_path: "/Applications/Moonlight.app/Contents/MacOS/Moonlight",
     install_hint_host: "winget install -e --id LizardByte.Sunshine",
     install_hint_client: "brew install --cask moonlight",
   },
@@ -101,6 +85,9 @@ const MOCK_BOOTSTRAP: BootstrapPayload = {
     adb_installed: false,
     scrcpy_installed: false,
     openmtp_installed: false,
+  },
+  settings: {
+    auto_clipboard_sync: false,
   },
 };
 
@@ -114,6 +101,16 @@ export async function refreshEcosystem(): Promise<BootstrapPayload> {
   return invoke<BootstrapPayload>("refresh_ecosystem");
 }
 
+export async function setAutoClipboardSync(enabled: boolean): Promise<AppSettings> {
+  if (!isTauriRuntime()) return { auto_clipboard_sync: enabled };
+  return invoke<AppSettings>("set_auto_clipboard_sync", { enabled });
+}
+
+export async function deletePeer(peerId: string): Promise<PeerDevice[]> {
+  if (!isTauriRuntime()) return MOCK_BOOTSTRAP.peers.filter((p) => p.id !== peerId);
+  return invoke<PeerDevice[]>("delete_peer", { peerId });
+}
+
 export async function wakePeer(mac: string, ip?: string): Promise<string> {
   if (!isTauriRuntime()) return `⚡ [Preview] Magic Packet enviado para ${mac}`;
   return invoke<string>("wake_peer", { mac, ip: ip ?? null });
@@ -124,9 +121,9 @@ export async function probeStreamingHost(ip: string): Promise<RemoteHostProbe> {
     return {
       ip,
       reachable: true,
-      sunshine_http_open: false,
-      sunshine_https_open: false,
-      sunshine_webui_open: false,
+      sunshine_http_open: true,
+      sunshine_https_open: true,
+      sunshine_webui_open: true,
       latency_ms: 4,
     };
   }
@@ -146,7 +143,19 @@ export async function startGameStream(
   });
 }
 
-export async function installStreamingComponent(component: "sunshine" | "moonlight"): Promise<string> {
+export async function openSunshinePinPage(ip: string): Promise<string> {
+  if (!isTauriRuntime()) return `Abrindo https://${ip}:47990/pin`;
+  return invoke<string>("open_sunshine_pin_page", { ip });
+}
+
+export async function openDownloadsFolder(): Promise<string> {
+  if (!isTauriRuntime()) return "Abrindo pasta Downloads/SyncSystems";
+  return invoke<string>("open_downloads_folder");
+}
+
+export async function installStreamingComponent(
+  component: "sunshine" | "moonlight"
+): Promise<string> {
   if (!isTauriRuntime()) return `[Preview] Instalador de ${component} acionado.`;
   return invoke<string>("install_streaming_component", { component });
 }
@@ -201,6 +210,7 @@ export async function subscribeSyncEvents(handlers: {
   onActivities?: (items: TransferActivity[]) => void;
   onProgress?: (prog: TransferProgressPayload) => void;
   onToast?: (msg: string) => void;
+  onSettings?: (settings: AppSettings) => void;
 }): Promise<UnlistenFn[]> {
   if (!isTauriRuntime()) return [];
   const unlistens: UnlistenFn[] = [];
@@ -226,6 +236,13 @@ export async function subscribeSyncEvents(handlers: {
   }
   if (handlers.onToast) {
     unlistens.push(await listen<string>("sync://toast", (ev) => handlers.onToast!(ev.payload)));
+  }
+  if (handlers.onSettings) {
+    unlistens.push(
+      await listen<AppSettings>("sync://settings-updated", (ev) =>
+        handlers.onSettings!(ev.payload)
+      )
+    );
   }
 
   return unlistens;
