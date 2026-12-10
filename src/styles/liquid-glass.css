@@ -436,10 +436,33 @@ button:disabled {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
   padding: 12px 16px;
   border-radius: 20px;
   background: linear-gradient(90deg, rgba(86, 204, 242, 0.13), rgba(255, 255, 255, 0.04));
   border: 1px solid rgba(135, 224, 255, 0.22);
+  box-shadow: inset 0 1px 0.5px rgba(255, 255, 255, 0.3);
+}
+
+.local-banner-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.update-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 11px 16px;
+  border-radius: 18px;
+  background: linear-gradient(90deg, rgba(16, 185, 129, 0.18), rgba(86, 204, 242, 0.14));
+  border: 1px solid rgba(52, 211, 153, 0.42);
   box-shadow: inset 0 1px 0.5px rgba(255, 255, 255, 0.3);
 }
 
@@ -871,6 +894,40 @@ dialog.liquid-dialog::backdrop {
   background: linear-gradient(135deg, rgba(251, 191, 36, 0.4), rgba(217, 119, 6, 0.5));
   border-color: rgba(251, 191, 36, 0.6);
   color: #fffbeb;
+}
+
+.gm-big-btn.danger {
+  background: linear-gradient(135deg, rgba(244, 63, 94, 0.38), rgba(190, 18, 60, 0.48));
+  border-color: rgba(251, 113, 133, 0.55);
+  color: #ffe4e6;
+}
+
+.gm-pill-btn.danger {
+  background: rgba(244, 63, 94, 0.16);
+  border-color: rgba(251, 113, 133, 0.42);
+  color: #fecdd3;
+}
+
+.gm-pill-btn.danger:hover:not(:disabled) {
+  background: rgba(244, 63, 94, 0.28);
+  border-color: rgba(251, 113, 133, 0.65);
+}
+
+.gm-update-callout {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: linear-gradient(135deg, rgba(16, 185, 129, 0.16), rgba(86, 204, 242, 0.12));
+  border: 1px solid rgba(52, 211, 153, 0.42);
+}
+
+.gm-update-callout > div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 
 .gm-big-btn.is-busy {

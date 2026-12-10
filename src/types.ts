@@ -4,6 +4,21 @@ export type ConnectionChannel = "lan_mdns" | "local_send" | "pinned_host" | "tai
 
 export interface AppSettings {
   auto_clipboard_sync: boolean;
+  allow_remote_power: boolean;
+}
+
+export type PowerAction = "sleep" | "shutdown" | "lock";
+
+export interface UpdateInfo {
+  current_version: string;
+  latest_version: string;
+  update_available: boolean;
+  release_name: string | null;
+  release_notes: string | null;
+  release_url: string;
+  download_url: string | null;
+  asset_name: string | null;
+  published_at: string | null;
 }
 
 export interface PeerDevice {
@@ -36,7 +51,7 @@ export interface PinnedPeerConfig {
 
 export interface TransferActivity {
   id: string;
-  kind: "file" | "clipboard";
+  kind: "file" | "clipboard" | "power";
   title: string;
   preview: string | null;
   size_bytes: number;
@@ -56,6 +71,11 @@ export interface StreamingReadiness {
   client_binary_path: string | null;
   install_hint_host: string;
   install_hint_client: string;
+  vigembus_ready: boolean;
+  host_service_running: boolean;
+  winnat_port_conflict: boolean;
+  sunshine_config_ready: boolean;
+  uac_secure_desktop_blocking: boolean;
 }
 
 export interface RemoteHostProbe {
@@ -93,4 +113,6 @@ export interface BootstrapPayload {
   settings: AppSettings;
   /** true quando o processo foi aberto no Gaming Mode do Steam Deck (gamescope) ou via --gaming/--deck */
   gaming_mode: boolean;
+  autostart_enabled: boolean;
+  app_version: string;
 }

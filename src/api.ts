@@ -6,9 +6,11 @@ import type {
   BootstrapPayload,
   PeerDevice,
   PinnedPeerConfig,
+  PowerAction,
   RemoteHostProbe,
   TransferActivity,
   TransferProgressPayload,
+  UpdateInfo,
 } from "./types";
 
 export const isTauriRuntime = (): boolean =>
@@ -79,6 +81,11 @@ const MOCK_BOOTSTRAP: BootstrapPayload = {
     client_binary_path: "/Applications/Moonlight.app/Contents/MacOS/Moonlight",
     install_hint_host: "winget install -e --id LizardByte.Sunshine",
     install_hint_client: "brew install --cask moonlight",
+    vigembus_ready: false,
+    host_service_running: false,
+    winnat_port_conflict: false,
+    sunshine_config_ready: false,
+    uac_secure_desktop_blocking: false,
   },
   android_tools: {
     kdeconnect_installed: false,
@@ -88,8 +95,11 @@ const MOCK_BOOTSTRAP: BootstrapPayload = {
   },
   settings: {
     auto_clipboard_sync: false,
+    allow_remote_power: true,
   },
   gaming_mode: false,
+  autostart_enabled: false,
+  app_version: "0.3.0",
 };
 
 export async function fetchBootstrap(): Promise<BootstrapPayload> {
@@ -103,8 +113,56 @@ export async function refreshEcosystem(): Promise<BootstrapPayload> {
 }
 
 export async function setAutoClipboardSync(enabled: boolean): Promise<AppSettings> {
-  if (!isTauriRuntime()) return { auto_clipboard_sync: enabled };
+  if (!isTauriRuntime()) {
+    return { auto_clipboard_sync: enabled, allow_remote_power: true };
+  }
   return invoke<AppSettings>("set_auto_clipboard_sync", { enabled });
+}
+
+export async function setAllowRemotePower(enabled: boolean): Promise<AppSettings> {
+  if (!isTauriRuntime()) {
+    return { auto_clipboard_sync: false, allow_remote_power: enabled };
+  }
+  return invoke<AppSettings>("set_allow_remote_power", { enabled });
+}
+
+export async function sendRemotePower(peerId: string, action: PowerAction): Promise<string> {
+  if (!isTauriRuntime()) {
+    return `⚡ [Preview] Ação '${action}' enviada para ${peerId}`;
+  }
+  return invoke<string>("send_remote_power", { peerId, action });
+}
+
+export async function getAutostartEnabled(): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return invoke<boolean>("get_autostart_enabled");
+}
+
+export async function setAutostartEnabled(enabled: boolean): Promise<boolean> {
+  if (!isTauriRuntime()) return enabled;
+  return invoke<boolean>("set_autostart_enabled", { enabled });
+}
+
+export async function checkForUpdates(): Promise<UpdateInfo> {
+  if (!isTauriRuntime()) {
+    return {
+      current_version: "0.3.0",
+      latest_version: "0.3.0",
+      update_available: false,
+      release_name: "SyncSystems v0.3.0",
+      release_notes: null,
+      release_url: "https://github.com/luizcfs/sync-systems/releases",
+      download_url: null,
+      asset_name: null,
+      published_at: null,
+    };
+  }
+  return invoke<UpdateInfo>("check_for_updates");
+}
+
+export async function openReleaseUrl(url: string): Promise<string> {
+  if (!isTauriRuntime()) return `Abrindo ${url}`;
+  return invoke<string>("open_release_url", { url });
 }
 
 export async function deletePeer(peerId: string): Promise<PeerDevice[]> {
@@ -159,6 +217,13 @@ export async function installStreamingComponent(
 ): Promise<string> {
   if (!isTauriRuntime()) return `[Preview] Instalador de ${component} acionado.`;
   return invoke<string>("install_streaming_component", { component });
+}
+
+export async function repairSunshineHost(
+  action: "vigembus" | "restart_service" | "fix_winnat" | "optimize_config" | "disable_uac_dimming"
+): Promise<string> {
+  if (!isTauriRuntime()) return `[Preview] Reparo '${action}' acionado.`;
+  return invoke<string>("repair_sunshine_host", { action });
 }
 
 export async function pushClipboardToPeer(peerId: string, text?: string): Promise<string> {

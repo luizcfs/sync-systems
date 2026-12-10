@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import {
+  ArrowUpCircle,
   Battery,
   BatteryCharging,
   CheckCircle2,
@@ -12,6 +13,7 @@ import {
   Gamepad2,
   Laptop,
   Monitor,
+  Moon,
   Power,
   Radio,
   RefreshCw,
@@ -25,14 +27,17 @@ import {
   Zap,
 } from "lucide-react";
 import {
+  checkForUpdates,
   exitApp,
   fetchBootstrap,
   installStreamingComponent,
   isTauriRuntime,
   openDownloadsFolder,
+  openReleaseUrl,
   probeStreamingHost,
   pushClipboardToPeer,
   refreshEcosystem,
+  sendRemotePower,
   setAutoClipboardSync,
   startGameStream,
   subscribeSyncEvents,
@@ -49,9 +54,11 @@ import type {
   ConnectionChannel,
   OsKind,
   PeerDevice,
+  PowerAction,
   RemoteHostProbe,
   StreamingReadiness,
   TransferActivity,
+  UpdateInfo,
 } from "../types";
 
 /* ==========================================================================
@@ -236,6 +243,8 @@ export const GamingWindow: React.FC<GamingWindowProps> = ({ onExitGamingMode }) 
   const [lockUntil, setLockUntil] = useState(0);
   const [clock, setClock] = useState(() => Date.now());
   const [confirmExitOpen, setConfirmExitOpen] = useState(false);
+  const [powerModalPeer, setPowerModalPeer] = useState<PeerDevice | null>(null);
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [exitScheduled, setExitScheduled] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
@@ -294,6 +303,12 @@ export const GamingWindow: React.FC<GamingWindowProps> = ({ onExitGamingMode }) 
       .finally(() => {
         if (alive) setLoading(false);
       });
+
+    checkForUpdates()
+      .then((info) => {
+        if (alive) setUpdateInfo(info);
+      })
+      .catch(() => undefined);
 
     subscribeSyncEvents({
       onPeers: setPeers,
@@ -636,6 +651,16 @@ export const GamingWindow: React.FC<GamingWindowProps> = ({ onExitGamingMode }) 
     }
   };
 
+  const handlePowerAction = async (peer: PeerDevice, action: PowerAction) => {
+    setPowerModalPeer(null);
+    try {
+      notify(await sendRemotePower(peer.id, action));
+      setProbeNonce((n) => n + 1);
+    } catch (e) {
+      notify(String(e));
+    }
+  };
+
   const cycleTab = (delta: number) => {
     setTab((cur) => {
       const idx = TAB_ORDER.indexOf(cur);
@@ -663,6 +688,13 @@ export const GamingWindow: React.FC<GamingWindowProps> = ({ onExitGamingMode }) 
       if (button === "a" || button === "start") void handleExit();
       else if (button === "b") setConfirmExitOpen(false);
       return true; // modal: nenhum outro botão vaza para a tela de trás
+    }
+    if (powerModalPeer) {
+      if (button === "b") {
+        setPowerModalPeer(null);
+        return true;
+      }
+      return isDirection(button) || button === "a" ? false : true;
     }
     switch (button) {
       case "l1":
@@ -922,6 +954,19 @@ export const GamingWindow: React.FC<GamingWindowProps> = ({ onExitGamingMode }) 
                 <ButtonGlyph label="X" />
                 <span>Apenas WoL</span>
               </button>
+              {hostStatus !== "off" &&
+                selectedHost.os !== "android" &&
+                selectedHost.channel !== "local_send" && (
+                  <button
+                    type="button"
+                    className="gm-pill-btn lg"
+                    data-gamepad-focusable="true"
+                    onClick={() => setPowerModalPeer(selectedHost)}
+                  >
+                    <Moon size={16} />
+                    <span>Energia PC</span>
+                  </button>
+                )}
               <button
                 type="button"
                 className="gm-icon-btn"
@@ -1098,6 +1143,17 @@ export const GamingWindow: React.FC<GamingWindowProps> = ({ onExitGamingMode }) 
                 <span>Acordar (WoL)</span>
               </button>
             )}
+            {peer.online && peer.os !== "android" && peer.channel !== "local_send" && (
+              <button
+                type="button"
+                className="gm-pill-btn"
+                data-gamepad-focusable="true"
+                onClick={() => setPowerModalPeer(peer)}
+              >
+                <Moon size={15} />
+                <span>Energia</span>
+              </button>
+            )}
             {isHostCandidate(peer) && peer.id !== selectedHost?.id && (
               <button
                 type="button"
@@ -1149,6 +1205,29 @@ export const GamingWindow: React.FC<GamingWindowProps> = ({ onExitGamingMode }) 
           <FolderOpen size={18} />
           <span>Abrir Pasta Downloads</span>
         </button>
+        {updateInfo?.update_available && (
+          <div className="gm-update-callout">
+            <div>
+              <strong>SyncSystems v{updateInfo.latest_version} disponível</strong>
+              <small className="gm-muted">
+                Versão atual: v{updateInfo.current_version} • Baixe no GitHub Releases
+              </small>
+            </div>
+            <button
+              type="button"
+              className="gm-pill-btn"
+              data-gamepad-focusable="true"
+              onClick={() => {
+                void openReleaseUrl(updateInfo.download_url ?? updateInfo.release_url).catch((e) =>
+                  notify(String(e))
+                );
+              }}
+            >
+              <ArrowUpCircle size={15} />
+              <span>Abrir Release</span>
+            </button>
+          </div>
+        )}
         <p className="gm-muted">
           Arquivos recebidos ficam em <code>Downloads/SyncSystems</code>. Aperte <ButtonGlyph label="A" /> em
           um texto recebido para copiá-lo no clipboard deste dispositivo.
@@ -1178,7 +1257,13 @@ export const GamingWindow: React.FC<GamingWindowProps> = ({ onExitGamingMode }) 
                   }}
                 >
                   <span className="gm-peer-icon">
-                    {isText ? <ClipboardCopy size={17} /> : <FileText size={17} />}
+                    {act.kind === "power" ? (
+                      <Power size={17} />
+                    ) : isText ? (
+                      <ClipboardCopy size={17} />
+                    ) : (
+                      <FileText size={17} />
+                    )}
                   </span>
                   <span className="gm-peer-text">
                     <strong>{act.title}</strong>
@@ -1188,7 +1273,7 @@ export const GamingWindow: React.FC<GamingWindowProps> = ({ onExitGamingMode }) 
                   </span>
                   <span className="gm-activity-hint">
                     <ButtonGlyph label="A" />
-                    {isText ? "Copiar" : "Abrir Pasta"}
+                    {act.kind === "power" ? "Energia" : isText ? "Copiar" : "Abrir Pasta"}
                   </span>
                 </button>
               );
@@ -1396,6 +1481,54 @@ export const GamingWindow: React.FC<GamingWindowProps> = ({ onExitGamingMode }) 
                 className="gm-pill-btn lg"
                 data-gamepad-focusable="true"
                 onClick={() => setConfirmExitOpen(false)}
+              >
+                <ButtonGlyph label="B" />
+                <span>Cancelar</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {powerModalPeer && (
+        <div
+          className="gm-overlay"
+          role="alertdialog"
+          aria-modal="true"
+          aria-labelledby="gm-power-title"
+        >
+          <div className="gm-card gm-exit-card">
+            <Moon size={30} />
+            <h2 id="gm-power-title">Energia • {powerModalPeer.name}</h2>
+            <p className="gm-muted">
+              Escolha como encerrar a sessão em {powerModalPeer.ip}. Em Suspensão, o Wake-on-LAN
+              continua pronto para acordar na hora.
+            </p>
+            <div className="gm-stack" style={{ width: "100%" }}>
+              <button
+                type="button"
+                className="gm-big-btn primary"
+                data-gamepad-focusable="true"
+                autoFocus
+                onClick={() => void handlePowerAction(powerModalPeer, "sleep")}
+              >
+                <Moon size={18} />
+                <span>Suspender {powerModalPeer.name} (Recomendado)</span>
+              </button>
+              <button
+                type="button"
+                className="gm-big-btn danger"
+                data-gamepad-focusable="true"
+                onClick={() => void handlePowerAction(powerModalPeer, "shutdown")}
+              >
+                <Power size={18} />
+                <span>Desligar {powerModalPeer.name}</span>
+              </button>
+              <button
+                type="button"
+                className="gm-pill-btn lg"
+                data-gamepad-focusable="true"
+                onClick={() => setPowerModalPeer(null)}
               >
                 <ButtonGlyph label="B" />
                 <span>Cancelar</span>
