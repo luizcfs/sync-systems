@@ -99,7 +99,7 @@ const MOCK_BOOTSTRAP: BootstrapPayload = {
   },
   gaming_mode: false,
   autostart_enabled: false,
-  app_version: "0.3.0",
+  app_version: "0.4.0",
 };
 
 export async function fetchBootstrap(): Promise<BootstrapPayload> {
@@ -146,10 +146,10 @@ export async function setAutostartEnabled(enabled: boolean): Promise<boolean> {
 export async function checkForUpdates(): Promise<UpdateInfo> {
   if (!isTauriRuntime()) {
     return {
-      current_version: "0.3.0",
-      latest_version: "0.3.0",
+      current_version: "0.4.0",
+      latest_version: "0.4.0",
       update_available: false,
-      release_name: "SyncSystems v0.3.0",
+      release_name: "SyncSystems v0.4.0",
       release_notes: null,
       release_url: "https://github.com/luizcfs/sync-systems/releases",
       download_url: null,

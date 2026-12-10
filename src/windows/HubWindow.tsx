@@ -123,7 +123,7 @@ export const HubWindow: React.FC<HubWindowProps> = ({ onEnterGamingMode }) => {
   const [progress, setProgress] = useState<TransferProgressPayload | null>(null);
   const [autoClipSync, setAutoClipSync] = useState(false);
   const [autostartEnabled, setAutostartEnabledState] = useState(false);
-  const [appVersion, setAppVersion] = useState("0.3.0");
+  const [appVersion, setAppVersion] = useState("0.4.0");
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [updateDismissed, setUpdateDismissed] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
