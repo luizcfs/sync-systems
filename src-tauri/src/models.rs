@@ -26,14 +26,48 @@ pub enum ConnectionChannel {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub auto_clipboard_sync: bool,
+    #[serde(default = "default_true")]
+    pub allow_remote_power: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
             auto_clipboard_sync: false,
+            allow_remote_power: true,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PowerAction {
+    Sleep,
+    Shutdown,
+    Lock,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemotePowerRequest {
+    pub action: PowerAction,
+    pub sender_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateInfo {
+    pub current_version: String,
+    pub latest_version: String,
+    pub update_available: bool,
+    pub release_name: Option<String>,
+    pub release_notes: Option<String>,
+    pub release_url: String,
+    pub download_url: Option<String>,
+    pub asset_name: Option<String>,
+    pub published_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,7 +104,7 @@ pub struct PinnedPeerConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TransferActivity {
     pub id: String,
-    pub kind: String, // "file" | "clipboard"
+    pub kind: String, // "file" | "clipboard" | "power"
     pub title: String,
     pub preview: Option<String>,
     pub size_bytes: u64,
@@ -91,6 +125,11 @@ pub struct StreamingReadiness {
     pub client_binary_path: Option<String>,
     pub install_hint_host: String,
     pub install_hint_client: String,
+    pub vigembus_ready: bool,
+    pub host_service_running: bool,
+    pub winnat_port_conflict: bool,
+    pub sunshine_config_ready: bool,
+    pub uac_secure_desktop_blocking: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

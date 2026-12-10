@@ -133,12 +133,229 @@ fn command_exists(bin: &str) -> bool {
         .unwrap_or(false)
 }
 
+pub fn parse_excluded_ports_conflict(netsh_output: &str) -> bool {
+    for line in netsh_output.lines() {
+        let nums: Vec<u16> = line
+            .split_whitespace()
+            .filter_map(|tok| tok.parse::<u16>().ok())
+            .collect();
+        if nums.len() >= 2 {
+            let start = nums[0];
+            let end = nums[1];
+            if start <= end && start <= 48010 && end >= 47984 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn build_sunshine_conf_patch(existing: &str, local_ip: &str, hostname: &str) -> String {
+    let host_clean = hostname
+        .trim()
+        .to_ascii_lowercase()
+        .replace([' ', ','], "-");
+    let csrf_value = if host_clean.is_empty() {
+        format!("https://{local_ip}:47990")
+    } else {
+        format!(
+            "https://{local_ip}:47990,https://{host_clean}.local:47990,https://{host_clean}:47990"
+        )
+    };
+
+    let managed_keys: [(&str, &str); 6] = [
+        ("origin_web_ui_allowed", "lan"),
+        ("csrf_allowed_origins", &csrf_value),
+        ("controller", "enabled"),
+        ("gamepad", "auto"),
+        ("keyboard", "enabled"),
+        ("mouse", "enabled"),
+    ];
+
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut seen: Vec<&str> = Vec::new();
+
+    for raw_line in existing.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || !trimmed.contains('=') {
+            if !trimmed.is_empty() {
+                out_lines.push(raw_line.to_string());
+            }
+            continue;
+        }
+        let key = trimmed.split('=').next().unwrap_or("").trim();
+        if let Some((_, replacement)) = managed_keys.iter().find(|(k, _)| *k == key) {
+            if !seen.contains(&key) {
+                out_lines.push(format!("{key} = {replacement}"));
+                seen.push(key);
+            }
+        } else {
+            out_lines.push(raw_line.to_string());
+        }
+    }
+
+    for (key, value) in managed_keys {
+        if !seen.contains(&key) {
+            out_lines.push(format!("{key} = {value}"));
+        }
+    }
+
+    let mut result = out_lines.join("\n");
+    if !result.ends_with('\n') {
+        result.push('\n');
+    }
+    result
+}
+
+pub fn is_sunshine_conf_ready(content: &str) -> bool {
+    let mut lan_ok = false;
+    let mut controller_ok = false;
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with('#') || !trimmed.contains('=') {
+            continue;
+        }
+        let mut parts = trimmed.splitn(2, '=');
+        let key = parts.next().unwrap_or("").trim();
+        let val = parts.next().unwrap_or("").trim();
+        if key == "origin_web_ui_allowed" && val.eq_ignore_ascii_case("lan") {
+            lan_ok = true;
+        }
+        if (key == "controller" && val.eq_ignore_ascii_case("enabled"))
+            || (key == "gamepad" && !val.eq_ignore_ascii_case("disabled"))
+        {
+            controller_ok = true;
+        }
+    }
+    lan_ok && controller_ok
+}
+
+fn detect_vigembus_ready() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        Command::new("sc.exe")
+            .args(["query", "ViGEmBus"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map(|o| {
+                if !o.status.success() {
+                    return false;
+                }
+                let text = String::from_utf8_lossy(&o.stdout);
+                text.contains("RUNNING") || text.contains("4  ")
+            })
+            .unwrap_or(false)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+fn detect_sunshine_service_running() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        Command::new("sc.exe")
+            .args(["query", "SunshineService"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map(|o| {
+                if !o.status.success() {
+                    return false;
+                }
+                let text = String::from_utf8_lossy(&o.stdout);
+                text.contains("RUNNING") || text.contains("4  ")
+            })
+            .unwrap_or(false)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+fn detect_winnat_port_conflict() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        Command::new("netsh.exe")
+            .args(["interface", "ipv4", "show", "excludedportrange", "protocol=tcp"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map(|o| parse_excluded_ports_conflict(&String::from_utf8_lossy(&o.stdout)))
+            .unwrap_or(false)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+fn detect_sunshine_config_ready() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        let conf_path = Path::new(r"C:\Program Files\Sunshine\config\sunshine.conf");
+        std::fs::read_to_string(conf_path)
+            .map(|c| is_sunshine_conf_ready(&c))
+            .unwrap_or(false)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+pub fn parse_uac_secure_desktop_enabled(reg_output: &str) -> bool {
+    for line in reg_output.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("PromptOnSecureDesktop") {
+            if let Some(val) = trimmed.split_whitespace().last() {
+                return val.eq_ignore_ascii_case("0x1") || val == "1";
+            }
+        }
+    }
+    false
+}
+
+fn detect_uac_secure_desktop_blocking() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        Command::new("reg.exe")
+            .args([
+                "query",
+                r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System",
+                "/v",
+                "PromptOnSecureDesktop",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map(|o| parse_uac_secure_desktop_enabled(&String::from_utf8_lossy(&o.stdout)))
+            .unwrap_or(false)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
 pub async fn get_local_streaming_readiness() -> StreamingReadiness {
     let os = detect_local_os();
     let (host_installed, host_variant) = detect_sunshine_or_apollo();
     let host_running = check_tcp_port("127.0.0.1", 47989, 350).await.is_some()
         || check_tcp_port("127.0.0.1", 47990, 350).await.is_some();
     let client_binary_path = detect_moonlight_binary();
+    let vigembus_ready = detect_vigembus_ready();
+    let host_service_running = detect_sunshine_service_running();
+    let winnat_port_conflict = detect_winnat_port_conflict();
+    let sunshine_config_ready = detect_sunshine_config_ready();
+    let uac_secure_desktop_blocking = detect_uac_secure_desktop_blocking();
 
     let (install_hint_host, install_hint_client) = match os {
         OsKind::Windows => (
@@ -169,6 +386,11 @@ pub async fn get_local_streaming_readiness() -> StreamingReadiness {
         client_binary_path,
         install_hint_host,
         install_hint_client,
+        vigembus_ready,
+        host_service_running,
+        winnat_port_conflict,
+        sunshine_config_ready,
+        uac_secure_desktop_blocking,
     }
 }
 
@@ -363,5 +585,155 @@ pub fn trigger_assisted_install(component: &str) -> Result<String, String> {
         _ => Err(format!(
             "Instalação automática de '{component}' não mapeada para este SO."
         )),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn encode_powershell_utf16_base64(script: &str) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut bytes = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    let mut out = String::with_capacity(((bytes.len() + 2) / 3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+pub fn repair_windows_sunshine_host(
+    action: &str,
+    local_ip: &str,
+    hostname: &str,
+) -> Result<String, String> {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (action, local_ip, hostname);
+        Err("Reparo de Host Sunshine é específico para Windows.".into())
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let (ps_script, ok_msg) = match action {
+            "vigembus" => (
+                r#"
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+$exe = Join-Path $env:TEMP 'ViGEmBus_1.22.0.exe'
+Invoke-WebRequest -Uri 'https://github.com/nefarius/ViGEmBus/releases/download/v1.22.0/ViGEmBus_1.22.0_x64_x86_arm64.exe' -OutFile $exe -UseBasicParsing
+$p = Start-Process -FilePath $exe -ArgumentList '/exenoui','/qn','/norestart' -Wait -PassThru
+Remove-Item $exe -Force -ErrorAction SilentlyContinue
+if ($p.ExitCode -eq 0 -or $p.ExitCode -eq 3010) {
+    Stop-Service SunshineService -Force -ErrorAction SilentlyContinue
+    Get-Process -Name 'sunshine*' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Service SunshineService -ErrorAction SilentlyContinue
+}
+"#.to_string(),
+                "Instalador do driver ViGEmBus v1.22.0 acionado (confirme o UAC e clique em Atualizar em instantes).".to_string(),
+            ),
+            "restart_service" => (
+                r#"
+Stop-Service SunshineService -Force -ErrorAction SilentlyContinue
+Get-Process -Name 'sunshine*' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep -Seconds 1
+Start-Service SunshineService
+"#.to_string(),
+                "Serviço SunshineService (SYSTEM) reiniciado via UAC!".to_string(),
+            ),
+            "fix_winnat" => (
+                r#"
+Stop-Service SunshineService -Force -ErrorAction SilentlyContinue
+Get-Process -Name 'sunshine*' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+net stop winnat
+netsh int ipv4 set dynamicport tcp start=49152 num=16384
+netsh int ipv6 set dynamicport tcp start=49152 num=16384
+net start winnat
+Start-Service SunshineService -ErrorAction SilentlyContinue
+"#.to_string(),
+                "Intervalo TCP do WinNAT ajustado (49152+) e SunshineService reiniciado via UAC.".to_string(),
+            ),
+            "optimize_config" => {
+                let conf_path = Path::new(r"C:\Program Files\Sunshine\config\sunshine.conf");
+                let existing = std::fs::read_to_string(conf_path).unwrap_or_default();
+                let patched = build_sunshine_conf_patch(&existing, local_ip, hostname)
+                    .replace('\'', "''");
+                (
+                    format!(
+                        "$p = 'C:\\Program Files\\Sunshine\\config\\sunshine.conf'\n[System.IO.File]::WriteAllText($p, '{patched}', [System.Text.UTF8Encoding]::new($false))\nStop-Service SunshineService -Force -ErrorAction SilentlyContinue\nGet-Process -Name 'sunshine*' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue\nStart-Service SunshineService -ErrorAction SilentlyContinue\n"
+                    ),
+                    "sunshine.conf otimizado (LAN + Controle + Teclado/Mouse) e serviço reiniciado!".to_string(),
+                )
+            }
+            "disable_uac_dimming" => (
+                "Set-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System' -Name 'PromptOnSecureDesktop' -Value 0 -Type DWord\n".to_string(),
+                "UAC ajustado para abrir na área de trabalho normal (compatível com Moonlight)!".to_string(),
+            ),
+            _ => return Err(format!("Ação de reparo desconhecida: {action}")),
+        };
+
+        let encoded = encode_powershell_utf16_base64(&ps_script);
+        let launcher = format!(
+            "Start-Process powershell -Verb RunAs -WindowStyle Hidden -ArgumentList '-NoProfile','-EncodedCommand','{encoded}'"
+        );
+        Command::new("powershell.exe")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &launcher])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("Falha ao solicitar elevação UAC para reparo do Sunshine: {e}"))?;
+
+        Ok(ok_msg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_winnat_port_conflict_in_netsh_output() {
+        let conflicting = "Porta Inicial    Porta Final\n  47965        48064\n  50000        50059 *\n";
+        let clean = "Porta Inicial    Porta Final\n   5357         5357\n  50000        50059 *\n";
+        assert!(parse_excluded_ports_conflict(conflicting));
+        assert!(!parse_excluded_ports_conflict(clean));
+    }
+
+    #[test]
+    fn patches_sunshine_conf_preserving_existing_keys() {
+        let existing = "min_threads = 2\norigin_web_ui_allowed = pc\n";
+        let patched = build_sunshine_conf_patch(existing, "10.0.0.5", "Gaming Host");
+        assert!(patched.contains("min_threads = 2"));
+        assert!(patched.contains("origin_web_ui_allowed = lan"));
+        assert!(patched.contains("csrf_allowed_origins = https://10.0.0.5:47990,https://gaming-host.local:47990,https://gaming-host:47990"));
+        assert!(patched.contains("controller = enabled"));
+        assert!(patched.contains("gamepad = auto"));
+        assert!(patched.contains("keyboard = enabled"));
+        assert!(patched.contains("mouse = enabled"));
+        assert!(is_sunshine_conf_ready(&patched));
+    }
+
+    #[test]
+    fn detects_uac_secure_desktop_from_reg_output() {
+        let enabled = "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System\n    PromptOnSecureDesktop    REG_DWORD    0x1\n";
+        let disabled = "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System\n    PromptOnSecureDesktop    REG_DWORD    0x0\n";
+        assert!(parse_uac_secure_desktop_enabled(enabled));
+        assert!(!parse_uac_secure_desktop_enabled(disabled));
     }
 }

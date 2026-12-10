@@ -9,15 +9,18 @@ use discovery::{
 };
 use integrations::{
     android_bridge::{detect_android_tools, launch_android_action},
+    autostart::{is_autostart_enabled, set_autostart_enabled as toggle_os_autostart},
+    power::send_remote_power_command,
     streaming::{
         get_local_streaming_readiness, open_url_or_path, probe_remote_streaming_host,
-        smart_wake_and_stream, trigger_assisted_install,
+        repair_windows_sunshine_host, smart_wake_and_stream, trigger_assisted_install,
     },
+    updater::{check_github_updates, open_validated_release_url, CURRENT_VERSION},
     wol::send_wake_on_lan,
 };
 use models::{
-    AndroidToolsStatus, AppSettings, ConnectionChannel, PeerDevice, PinnedPeerConfig,
-    RemoteHostProbe, StreamingReadiness, TransferActivity, LOCALSEND_PORT,
+    AndroidToolsStatus, AppSettings, ConnectionChannel, PeerDevice, PinnedPeerConfig, PowerAction,
+    RemoteHostProbe, StreamingReadiness, TransferActivity, UpdateInfo, LOCALSEND_PORT,
 };
 use serde::Serialize;
 use std::sync::{Arc, OnceLock};
@@ -38,6 +41,8 @@ pub struct BootstrapPayload {
     pub settings: AppSettings,
     /// `true` quando o app foi aberto no Gaming Mode do Steam Deck (gamescope) ou via `--gaming`/`--deck`.
     pub gaming_mode: bool,
+    pub autostart_enabled: bool,
+    pub app_version: String,
 }
 
 static GAMING_MODE: OnceLock<bool> = OnceLock::new();
@@ -83,6 +88,7 @@ async fn get_bootstrap_state(state: State<'_, Arc<AppState>>) -> Result<Bootstra
     let streaming = get_local_streaming_readiness().await;
     let android_tools = detect_android_tools();
     let settings = state.settings.read().await.clone();
+    let autostart_enabled = is_autostart_enabled();
 
     Ok(BootstrapPayload {
         local_device,
@@ -92,6 +98,8 @@ async fn get_bootstrap_state(state: State<'_, Arc<AppState>>) -> Result<Bootstra
         android_tools,
         settings,
         gaming_mode: is_gaming_mode(),
+        autostart_enabled,
+        app_version: CURRENT_VERSION.to_string(),
     })
 }
 
@@ -131,6 +139,52 @@ async fn set_auto_clipboard_sync(
     };
     let _ = app.emit("sync://settings-updated", updated.clone());
     Ok(updated)
+}
+
+#[tauri::command]
+async fn set_allow_remote_power(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    enabled: bool,
+) -> Result<AppSettings, String> {
+    let updated = {
+        let mut s = state.settings.write().await;
+        s.allow_remote_power = enabled;
+        persist_settings(&s);
+        s.clone()
+    };
+    let _ = app.emit("sync://settings-updated", updated.clone());
+    Ok(updated)
+}
+
+#[tauri::command]
+async fn send_remote_power(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    peer_id: String,
+    action: PowerAction,
+) -> Result<String, String> {
+    send_remote_power_command(&app, &state, &peer_id, action).await
+}
+
+#[tauri::command]
+fn get_autostart_enabled() -> Result<bool, String> {
+    Ok(is_autostart_enabled())
+}
+
+#[tauri::command]
+fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
+    toggle_os_autostart(enabled)
+}
+
+#[tauri::command]
+async fn check_for_updates() -> Result<UpdateInfo, String> {
+    check_github_updates().await
+}
+
+#[tauri::command]
+fn open_release_url(url: String) -> Result<String, String> {
+    open_validated_release_url(&url)
 }
 
 #[tauri::command]
@@ -206,6 +260,15 @@ async fn open_downloads_folder() -> Result<String, String> {
 #[tauri::command]
 async fn install_streaming_component(component: String) -> Result<String, String> {
     trigger_assisted_install(&component)
+}
+
+#[tauri::command]
+async fn repair_sunshine_host(
+    state: State<'_, Arc<AppState>>,
+    action: String,
+) -> Result<String, String> {
+    let local = build_local_peer_snapshot(&state).await;
+    repair_windows_sunshine_host(&action, &local.ip, &local.name)
 }
 
 #[tauri::command]
@@ -746,6 +809,7 @@ pub fn run() {
             open_sunshine_pin_page,
             open_downloads_folder,
             install_streaming_component,
+            repair_sunshine_host,
             push_clipboard_to_peer,
             send_files_to_peer,
             save_pinned_peer,
@@ -753,6 +817,12 @@ pub fn run() {
             toggle_hub_window,
             get_gaming_mode,
             exit_app,
+            send_remote_power,
+            set_allow_remote_power,
+            get_autostart_enabled,
+            set_autostart_enabled,
+            check_for_updates,
+            open_release_url,
         ])
         .run(tauri::generate_context!())
         .expect("erro fatal ao iniciar aplicação Tauri SyncSystems");

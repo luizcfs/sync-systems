@@ -1,9 +1,10 @@
 pub mod localsend;
 
 use crate::discovery::{build_local_peer_snapshot, AppState};
+use crate::integrations::power::{action_label_pt, execute_local_power_action};
 use crate::models::{
-    ConnectionChannel, PeerDevice, TransferActivity, TransferProgressPayload, LOCALSEND_PORT,
-    SYNCSYSTEMS_PORT,
+    ConnectionChannel, PeerDevice, PowerAction, RemotePowerRequest, TransferActivity,
+    TransferProgressPayload, LOCALSEND_PORT, SYNCSYSTEMS_PORT,
 };
 use axum::{
     extract::{DefaultBodyLimit, Multipart, State},
@@ -56,6 +57,7 @@ pub fn spawn_transfer_server(app: AppHandle, state: Arc<AppState>) {
             .route("/api/v1/info", get(handle_info))
             .route("/api/v1/clipboard", post(handle_clipboard))
             .route("/api/v1/upload", post(handle_file_upload))
+            .route("/api/v1/power", post(handle_power))
             .layer(DefaultBodyLimit::disable())
             .layer(CorsLayer::permissive())
             .with_state(ctx);
@@ -177,6 +179,51 @@ async fn handle_clipboard(
     Ok(StatusCode::OK)
 }
 
+async fn handle_power(
+    State(ctx): State<HttpCtx>,
+    Json(body): Json<RemotePowerRequest>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let allowed = ctx.state.settings.read().await.allow_remote_power;
+    if !allowed {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Controle remoto de energia desativado neste dispositivo.".to_string(),
+        ));
+    }
+
+    let label = action_label_pt(body.action);
+    let item = TransferActivity {
+        id: uuid::Uuid::new_v4().to_string(),
+        kind: "power".to_string(),
+        title: format!("Energia ({label}) solicitada por {}", body.sender_name),
+        preview: Some(format!("Ação executada: {label}")),
+        size_bytes: 0,
+        peer_name: body.sender_name.clone(),
+        direction: "received".to_string(),
+        saved_path: None,
+        timestamp: Local::now().format("%H:%M:%S").to_string(),
+    };
+    record_activity(&ctx.state, &ctx.app, item).await;
+
+    let toast_msg = match body.action {
+        PowerAction::Sleep => format!("🌙 Suspensão remota solicitada por {}...", body.sender_name),
+        PowerAction::Shutdown => {
+            format!("⏻ Desligamento remoto solicitado por {}...", body.sender_name)
+        }
+        PowerAction::Lock => format!("🔒 Bloqueio remoto solicitado por {}...", body.sender_name),
+    };
+    let _ = ctx.app.emit("sync://toast", toast_msg);
+
+    // Delay curto garante que a resposta HTTP 200 chegue ao remetente antes da placa de rede dormir
+    let action = body.action;
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        let _ = execute_local_power_action(action);
+    });
+
+    Ok(StatusCode::OK)
+}
+
 async fn handle_file_upload(
     State(ctx): State<HttpCtx>,
     mut multipart: Multipart,
@@ -275,7 +322,7 @@ pub fn sanitize_filename(name: &str) -> String {
         .replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_")
 }
 
-pub async fn record_activity(state: &Arc<AppState>, app: &AppHandle, item: TransferActivity) {
+pub(crate) async fn record_activity(state: &Arc<AppState>, app: &AppHandle, item: TransferActivity) {
     let mut list = state.activities.write().await;
     list.insert(0, item);
     if list.len() > 40 {
